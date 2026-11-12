@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- System container (dsh-go fork): the quit dialog (runtime/QuitActivity.kt) and the ongoing
+     notification's Quit action (DshService). English here, Chinese in values-zh/. -->
+<resources>
+    <string name="service_quit">Quit</string>
+    <string name="quit_title">Quit DSH Go and the container?</string>
+    <string name="quit_message">Stops the local engine, shuts the system container down (the services in it stop too), then closes the app.</string>
+    <string name="quit_confirm">Quit</string>
+    <string name="quit_cancel">Cancel</string>
+    <string name="quit_progress">Stopping the engine and the system container…</string>
+    <string name="quit_container_failed">The system container did not shut down</string>
+</resources>

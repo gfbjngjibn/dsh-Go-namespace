@@ -16,6 +16,7 @@
 - [设置](zh/10-settings.md)：设置页每一项的作用、检查更新
 - [常见问题](zh/11-faq.md)：连不上、后台被关、引擎启动、手机操控、宠物、插件、App 发送的数据
 - [DS Bot](zh/12-bots.md)：手机端支持、工作目录、复制 Bot
+- [用系统容器跑引擎](zh/90-system-container.md)：运行要求、和兼容启动的区别、容器存储、网络、备份与恢复、退出与删除（自用分叉）
 
 ## English
 
@@ -31,3 +32,4 @@
 - [Settings](en/10-settings.md): what each setting does, checking for updates
 - [Troubleshooting](en/11-faq.md): connection, background, engine start, phone control, pets, plugins, what the app sends
 - [DS Bot](en/12-bots.md): mobile support, working directories, duplicating a Bot
+- [Running the engine in the system container](en/90-system-container.md): requirements, how it differs from compatible launch, container storage, network, backup and restore, quitting and deleting (self-use fork)

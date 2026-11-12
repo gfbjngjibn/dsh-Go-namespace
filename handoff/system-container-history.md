@@ -1197,3 +1197,24 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - **先在设备上单独验了命令**：容器里建一个测试链接（标签 `s0`），以 App uid 经 `su -W --ksu-no-new-privs -c '/system/bin/restorecon <路径>'` → 退出码 0，标签变成 `s0:c90,c257,c512,c768`（输出里有几行 "SELinux: Loaded file context from: …"，成功时不进日志）。
 - **真机**（APK 11121848，容器开着、`/etc/localtime` 是上面 `timedatectl` 建的那个）：装上后打开 App，日志 "system container time zone: Asia/Shanghai"，没有 "keeps its time zone"，容器没重启（init 还是 8904）。容器里：root、`su - ubuntu`、`systemd-run` 起的服务、`timedatectl` 都是 Asia/Shanghai（CST +0800）；`/etc/localtime -> ../usr/share/zoneinfo/Asia/Shanghai`，标签带 App 的分类；`/etc/timezone` 0644，`ubuntu` 读得到；`etc` 下没有留下 `.localtime.dsh-app`、`.timezone.dsh-app`。
 - **没管的**：`GuestFiles` 沿容器建的软链接打开文件仍会失败（用户定这次不管）；tzdata 升级后 `usr/share/zoneinfo` 里的链接（如 `Asia/Calcutta`）也会变成 `s0`，手机时区恰好是这种链接名时 App 判断"镜像里没有这个时区"，不变（`Asia/Shanghai` 是普通文件，不受影响）。
+
+## 19. 减少和上游的冲突：A + B（2026-11-12 晚到 11-13，第十二个会话，已提交、没推送）
+
+用户定先做 A（本机合并配置）+ B（把内容搬进我们自己的文件）。
+
+- **A（只在本机 `.git/`，不进仓库）**：`git config rerere.enabled true`；`merge.dsh-regen.driver true`；`.git/info/attributes` 让 `app/lib/l10n/app_*.arb`、`app/lib/l10n/gen/*.dart`、`app/assets/skills/dsh-go-guide/*` 冲突时取我们这边，合完必须跑 `l10n_merge.py`、`guide_sync.py`。临时 worktree 实测过：生成物自动取 ours，`parts/*.arb` 照常冲突。
+- **B（工作区里，未暂存）**：
+  - Android 字符串：`service_quit`、`quit_*` 挪到 `res/values{,-zh}/system_container_strings.xml`，`i18n_strings.xml` 还原成上游。
+  - Dart 文案：87 个键挪到 `parts/system_container_{zh,en}.arb`，`phone_*.arb` 还原；合并结果的键和值与之前完全相同。
+  - 指南：FAQ「用系统容器跑引擎」一节挪成 `docs/guide/{zh,en}/90-system-container.md`，README 中英各加一行，`11-faq.md` 还原；`guide_sync --check` 过。
+  - 测试：用例挪到 `runtime/SystemModeTest.kt`、`files/GuestFilesSystemTest.kt`，四个上游测试文件还原（`ProcessLaunchGuardTest` 白名单一行保留）。
+  - 构建：系统镜像代码挪到 `runtime/container/system_image.py`（自己的 Entry 和 tar 写入，导入 rtbuild 的 deb/tar 小工具），`rtbuild.py` 与上游完全一致；`runtime/container/build-system.sh` 由 `build-runtime.sh` 在最后的 `main "$@"` 前 source（文件不存在就跳过：上游测试会把脚本复制到临时目录当库用），它把上游 `main` 改名为 `upstream_main` 再包一层；依赖解析在子 shell 里换 `LOCKS`、`UBUNTU_EXTRA` 复用上游的 `ubuntu_extra_debs`，锁文件挪到 `runtime/container/locks/ubuntu-noble-arm64.json`。`build-runtime.sh` 相对上游只剩 proot `.102` 的 4 行 + 这 3 行。
+- **验证到哪了**：新模块用旧输入重建，压缩包、`system.json`、报告与原来逐字节相同；依赖重新解析得到相同的锁；`l10n_merge --check`、`guide_sync --check`、`flutter analyze` 过；`runtime/tests` 99 个全过；`app/tool` 只有已知缺 numpy 的一个。`--system-only` 只用中途的"接管并 exit"旧写法跑过（现已改成包 main）。
+- 完整构建用新写法（包 main）跑通了：`RUNTIME_OUT=<临时目录> runtime/build-runtime.sh arm64-v8a`，先出运行时 `r15-…-54858cb8a35a`，再出系统镜像 `s1-…-3b39e6fc5c2b`，退出码 0（运行时版本号变了是因为 `build-runtime.sh` 的哈希在输入里，内容不变）。
+- 之后（额度重置后）补完的验证：
+  - `--system-only` 用包 main 的写法重跑：退出码 0；`libdshns.so` 的 sha256 不变（`d37e6799…`，和平板上的一样，签名不变、不重启容器）；镜像只有 `image.json` 里的版本号变了（`s1-…-3b39e6fc5c2b`）；`runtime/out` 里的运行时没动（`…2caa7df10841`）。
+  - Kotlin 全量 2290 个、0 失败（用例只是挪了位置，总数不变；`SystemModeTest`、`GuestFilesSystemTest` 各 3 个跑到了）。
+  - APK 11130005（1.0.15）：本机核对过包里有 `dsh-go-guide/{zh,en}-90-system-container.md`、`quit_title`/`service_quit`、新镜像。装到平板后打开 App：没有升级、没有重启容器，`launch method: system`、引擎监听。界面上：引擎页系统容器区块的文案（Dart）、「退出 DSH Go（含容器）」的原生确认框（点了取消）、常驻通知的「停止引擎」「退出」、诊断页的「系统容器启动」都正常；引擎的 `/root/.dsh/skills/dsh-go-guide/{zh,en}/90-system-container.md` 和 README 里的条目都装上了。
+  - 中途 Claude Code 自己崩了一次（bun 段错误），打 APK 的后台任务结果丢了，但 APK 已经打完；构建前按锁文件取的依赖、构建后 `pubspec.lock` 都核对过再还原。WSL 里 `ps` 之后一直卡住（多半是崩溃留下的进程让读 `/proc` 阻塞），没再用。
+- **结果**：相对上游改动的上游文件从 39 个降到 29 个，其中 7 个是生成物（交给本机合并规则），要手合的 22 个；上次冲突过的 `i18n_strings.xml`×2、`11-faq.md`×2、`GuestFilesTest`、`rtbuild.py` 都不在了。我们自己的文件 40 个。
+- 剩下的（§6 讨论里的 C 类，没做）：`RuntimeController`、`DshProcess` 的系统容器代码收进自己的类、只留一行调用；`PhoneControl` 那 3 处挪到 `PhoneBridge`；`RuntimePlugin` + `runtime_bridge.dart` 开自己的 channel。

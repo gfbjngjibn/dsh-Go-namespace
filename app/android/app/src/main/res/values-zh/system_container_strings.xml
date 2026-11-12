@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- System container (dsh-go fork): the quit dialog (runtime/QuitActivity.kt) and the ongoing
+     notification's Quit action (DshService). Chinese here, English in values/. -->
+<resources>
+    <string name="service_quit">退出</string>
+    <string name="quit_title">退出 DSH Go（含容器）？</string>
+    <string name="quit_message">停止本机引擎，关闭系统容器（容器里的服务会一起停止），然后退出 App。</string>
+    <string name="quit_confirm">退出</string>
+    <string name="quit_cancel">取消</string>
+    <string name="quit_progress">正在停止引擎和系统容器…</string>
+    <string name="quit_container_failed">系统容器没有正常关闭</string>
+</resources>
