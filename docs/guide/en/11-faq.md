@@ -17,6 +17,18 @@ To report a problem, export a diagnostics bundle here. It includes the version, 
 
 To let the AI look into it, tap **Let the AI read diagnostics**. The app writes a bounded snapshot for the local engine, then ask the AI to "check the diagnostics". The bundled `dsh-go-support` skill walks the symptoms and drafts an issue you can paste.
 
+### Crashes and automatic failure analysis
+
+The app keeps bounded local records of error categories, a few app/framework source locations and voice stages, without exception bodies, recordings or chat content. On Android 11 and later it also attempts to read this app's historical process-exit reasons. Missing or empty system records do not prove there was no failure, and are not complete crash stacks.
+
+In an ordinary local chat, ask the AI to check the recent crash. Supported versions expose a diagnostics tool that refreshes and reads individual sections, without a manual export, enabling Phone control or granting accessibility. In Safe mode or with an older runtime, the published snapshot remains the fallback; export only if more evidence is needed.
+
+**Automatic failure analysis** is off by default. Enabling it explains that, after a failure and only while the app is foregrounded and connected to the working local engine, allowlisted versions, device/system facts, error categories, source locations, voice stages and exit reasons are sent to the model provider configured on that engine. Model charges may apply. Chat bodies, recordings, credentials, raw logs and system input-method evidence are excluded. After an app crash, analysis must wait until the app is reopened and connected.
+
+Analysis uses a separate tool-free conversation, without switching your current chat, performing repairs or publishing to GitHub. Matching failures are grouped; failed or ambiguous attempts are not retried automatically. Check its status here and tap the report entry to read the analysis. Disabling it, switching to a remote host or backgrounding the app prevents new requests and attempts to stop ongoing analysis; sent data and generated conversations cannot be retracted.
+
+If local analysis records cannot be read or saved, automatic analysis pauses and a recovery entry appears. Recovery is local only: it baselines already retained failures without resending old requests, then resumes handling future failures after a successful save. Failed recovery remains paused and is not retried in a loop.
+
 ### Input-method or keyboard problems
 
 After reproducing the problem, use **Capture recent events** under **System input-method diagnostics**, read the native prompt and confirm it yourself. It only reuses an already selected and connected Shizuku, Sui, wireless-debugging or Root channel; it does not request permissions, open a background screen or operate an editor. With no channel available, **Phone-control permissions (optional)** lets you choose whether to configure one.
@@ -30,7 +42,17 @@ Results stay in app memory. Only **Let the AI read diagnostics** or a manual bun
 <!-- nav: commonSettings,phoneEngineKeepAlive -->
 `Settings › Background running` · [Open](dshgo://open/background)
 
-Follow the guide to turn off battery optimization, keep the "engine running" notification, and lock the app in Recents. Limits vary by brand, and Android may still stop the engine.
+Android: follow the guide to turn off battery optimization, keep the "engine running" notification, and lock the app in Recents. After system reclamation of the whole app, a local engine with saved launch options requests restoration. A manual stop is not revived, and launches with temporary environment overrides do not restore automatically. This restarts the engine, not interrupted commands or phone actions. Vendor restrictions still apply.
+
+On supported Android app versions, **Silent audio protection** and **Background location protection** can be enabled separately. Both switches are off by default and work only while a local task runs and the app is in the background. They may use more battery and do not prevent the system from pausing or stopping a task. Older app versions don’t show these switches.
+
+Turning on location protection asks for approximate location if it hasn’t already been granted. On Android 10 and later, select “Allow all the time.” If the prompt doesn’t offer it or you only allowed access while using the app, tap **Current status** to open system settings and choose “Allow all the time” under Location in DSH Go’s Permissions. Denying access leaves the preference on but location protection inactive. If system location services are off, tap the status to open their settings. This feature doesn’t save or send coordinates. Turning the switch off stops location updates without revoking system permission; revoke it in system settings.
+
+Android: a separate service keeps the remote connection active without an app-imposed time limit when you switch apps or lock the screen. It does not start the local engine. Network changes, force stop, and system restrictions can still interrupt the connection. Remote silent audio and background location protections are optional and off by default. Location uses approximate access only, requires your permission, and does not save or send coordinates.
+
+iOS: this page offers separate audio and location protection switches, both off by default. They are used only while a local task is running in the background, and released when the task ends, the engine stops or the switch is turned off. Audio protection plays silence, uses more battery and yields to recording, calls or other audio use. Location protection needs Always location access and uses extra power and location permissions, but does not store coordinates. If access is denied, this page links to system settings.
+
+The iOS 26 system continued task remains the default path; the system can refuse, cancel or expire it. Enhanced protection is also best-effort, not unlimited background execution or survival after force quit. Keep long tasks in the foreground or use a remote host when reliable execution matters.
 
 For notifications, also turn on the alerts you want in the app's **Notifications** and allow DSH Go notifications in system settings. Alerts from remote hosts need the app running and the connection online.
 
@@ -41,6 +63,8 @@ For notifications, also turn on the alerts you want in the app's **Notifications
 Direct local engine launch is off by default; you turn it on under Developer options. Once it is on, on a phone where a direct start fails (Android 16 blocks it, for one), it switches to compatible launch on its own: that doesn't count as a failed start and doesn't lead to Safe mode. It keeps using compatible launch until an app update brings a new runtime, and **Diagnostics** shows **Direct launch failed**. To try again, stop the local engine, then turn on **Direct local engine launch** under **Developer options** on the Diagnostics page.
 
 After an upgrade from an earlier version, the first direct start tidies your plugin files once; the engine shows **Tidying plugin files** meanwhile. If the phone is short of space or the tidy-up doesn't finish, that start uses compatible launch, **Fallback reason** on the **Diagnostics** page says why, and the next start carries on. No files are lost.
+
+**tawcroot fast launch** is also under **Developer options**, on by default, and only one of it and direct launch can be on. With it on, tawcroot runs the local engine: it starts about three times faster, and package installs and apt get faster too. If it can't start, the app switches to compatible launch on its own; that doesn't count as a failed start either, and **Diagnostics** shows **tawcroot failed to start**. To try again, stop the local engine and turn it back on. The first start after you turn it off first turns the hard links it made into ordinary files, and the engine shows **Tidying plugin files**. If the phone is short on space, that start fails and says how much is missing; free up space or turn tawcroot back on. No files are lost.
 
 ## The app can chat, but headless reports MISSING_CREDENTIAL
 
@@ -66,7 +90,7 @@ If a task stopped midway: turning the screen off, locking the phone, or DSH maki
 
 ## The floating bar is in the way
 
-Tap the dot at the bar's left end (or **Shrink to a ball** in its card) to shrink it to a ball you can drag out of the way, or turn on **Collapse when idle** on the phone control page. The capsule and the ball fade when idle; lower **Idle opacity** to fade them more.
+Hold and drag the bar out of the way (left, middle or right, at any height), or drag it off the screen's edge to shrink it to a ball; tapping the dot at its left end (or **Shrink to a ball** in its card) does that too. **Collapse when idle** is on by default, so an idle capsule shrinks to a ball by itself; an idle ball fades and slides half out of sight over the edge. Lower **Idle opacity** to fade it more.
 
 ## The pet is gone
 
@@ -84,16 +108,18 @@ Check that the plugin is enabled, and restart the engine if asked. A plugin's na
 <!-- nav: commonSettings,hubPrivacy,usageStatsTitle -->
 `Settings › Privacy and sharing › Send anonymous usage stats` · [Open](dshgo://open/usage-stats)
 
-dsh-go’s own anonymous usage statistics are on by default; the switch is on the welcome screen the first time you open the app. If you updated from an earlier version, a one-time notice at the bottom of the home screen tells you, and can turn it off right there. While it's on, the app sends anonymous stats for the days before, at most once a day, and only this: app and Android version, CPU architecture, phone maker and model (such as `V2405A`, from 1.0.15), the maker's system and its version (such as OriginOS 5.0, from 1.0.15), app language, how the local engine was started, and that day's number of messages, voice inputs, phone control tasks, generations, shares and installed plugins. Devices are told apart by a random ID that changes every 90 days.
+dsh-go’s own anonymous usage statistics are on by default; the switch is on the welcome screen the first time you open the app. If you updated from an earlier version, a one-time notice at the bottom of the home screen tells you, and can turn it off right there. While it's on, the app sends anonymous stats for the days before, at most once a day, and only this: app and Android version, CPU architecture, phone maker and model (such as `V2405A`, from 1.0.15), the maker's system and its version (such as OriginOS 5.0, from 1.0.15), app language, how the local engine was started, and that day's number of messages, voice inputs (speech typed into the message box, not voice calls), phone control tasks, generations, shares and installed plugins. From 1.0.17 also: messages sent in the tavern, visits to the companion room, voice calls that connected, and the day's total input and output tokens that model replies reported (only the numbers the provider gives in its replies; channels that give none are not counted, and nothing is estimated). Devices are told apart by a random ID that changes every 90 days.
 
-These statistics never include accounts, API keys, chats, files, prompts or host addresses, or device identifiers such as phone number or IMEI. Turning this switch off stops these dsh-go statistics; the random ID and the counts kept on the phone are deleted at once.
+On Android, daily totals also include foreground activity, the first day of collection, reported model usage, feature outcomes, and crashes or hangs confirmed by Android. Collection is on by default; showing the notice only informs you and does not change when it starts. These reports cannot measure who is online now.
+
+These statistics never include accounts, API keys, chats, character cards, files, prompts, host addresses or which model you use, or device identifiers such as phone number or IMEI. Turning this switch off stops the feature and model collection and deletes that unsent data; on Android, one anonymous daily-activity count with no content is still reported. Reports already received by the server cannot be withdrawn.
 
 ## Local text recognition and Google ML Kit
 
 <!-- nav: commonSettings,hubSettingsPhoneControl -->
 `Settings › Phone control`
 
-Phone control uses bundled Google ML Kit Chinese text recognition (`com.google.mlkit:text-recognition-chinese:16.0.1`), enabled by default; turn it off separately with **On-device text recognition (ML Kit)** on that page. Recognition runs on this device; screenshots and recognized text are not sent to Google. Google’s SDK collects usage statistics such as device model, app version and processing time. The anonymous usage statistics switch above does not control this SDK.
+Phone control uses bundled Google ML Kit Chinese text recognition (`com.google.mlkit:text-recognition-chinese:16.0.1`), enabled by default; expand **More settings** on that page and turn it off separately with **Text recognition**. Recognition runs on this device; screenshots and recognized text are not sent to Google. Google’s SDK collects usage statistics such as device model, app version and processing time. The anonymous usage statistics switch above does not control this SDK.
 
 Screenshots and recognized text may be sent to your configured model as part of phone control. While off, recognition requests do not trigger SDK loading or initialization. Turning local recognition off prevents new recognition; work already started may still finish. It does not uninstall the SDK, clear previously accumulated SDK statistics, or guarantee that old SDK statistics stop being sent. A device that has never initialized the SDK and a device previously used with recognition enabled have different histories.
 

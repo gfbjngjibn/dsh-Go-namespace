@@ -19,8 +19,33 @@ val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProp
     listOf("storePassword", "keyPassword").all { !keyProps.getProperty(it).isNullOrEmpty() } &&
     file(keyProps.getProperty("storeFile")).exists()
 
+// Side-by-side test builds (tooling/build-apk.sh --side): their own package and launcher
+// name, so they install next to the released app instead of over it. Same signing key.
+val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
+val sideSuffix = ".test"
+// Static shortcuts name their target package literally; a side build's release
+// resources get a copy naming its own (registered further down).
+abstract class SideShortcuts : DefaultTask() {
+    @get:InputFile abstract val source: RegularFileProperty
+    @get:Input abstract val suffix: Property<String>
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun write() {
+        val main = "android:targetPackage=\"io.github.ccch1mneyyy.dsh_app\""
+        val text = source.get().asFile.readText()
+        check(main in text) { "shortcuts.xml no longer names the package as $main" }
+        val out = outputDir.get().asFile.resolve("xml")
+        out.mkdirs()
+        out.resolve("shortcuts.xml").writeText(
+            text.replace(main, "android:targetPackage=\"io.github.ccch1mneyyy.dsh_app${suffix.get()}\""))
+    }
+}
+
 // Per-ABI runtime bundles produced by runtime/build-runtime.sh.
 val runtimeOut = rootProject.file("../../runtime/out")
+// libtawcroot.so for the opt-in tawcroot launch method (runtime/tawcroot/build.py; missing = unavailable).
+val tawcrootOut = rootProject.file("../../runtime/out-tawcroot")
 
 // versionCode is the build minute, same encoding as tooling/build_number.py:
 // (year - 2026) * 10^8 + MMDDhhmm at UTC+8. tooling/build-apk.sh passes it as
@@ -35,6 +60,10 @@ fun buildMinuteVersionCode(): Int {
 android {
     namespace = "io.github.ccch1mneyyy.dsh_app"
     compileSdk = flutter.compileSdkVersion
+    // The device tests under src/androidTest are AndroidTestCase tests; these platform libraries
+    // carry that API (no longer in android.jar). Device-test classpath only.
+    useLibrary("android.test.base")
+    useLibrary("android.test.runner")
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -44,6 +73,8 @@ android {
 
     defaultConfig {
         applicationId = "io.github.ccch1mneyyy.dsh_app"
+        if (sideBuild) applicationIdSuffix = sideSuffix
+        manifestPlaceholders["appLabel"] = if (sideBuild) "DSH Go 测试" else "DSH Go"
         // java.nio.file (symlinks while unpacking the rootfs) needs API 26.
         minSdk = 26
         // Target 28 like Termux, so the API 29+ exec restriction on app-private
@@ -66,6 +97,9 @@ android {
     }
 
     sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(File(tawcrootOut, "jniLibs"))
+        }
         getByName("arm64") {
             assets.srcDir(File(runtimeOut, "arm64-v8a/assets"))
             jniLibs.srcDir(File(runtimeOut, "arm64-v8a/jniLibs"))
@@ -81,9 +115,20 @@ android {
         // nativeLibraryDir so they can be executed.
         jniLibs {
             useLegacyPackaging = true
+            // sherpa_onnx_android_* 1.13.4 and ORT Android 1.27.0 each ship an ORT 1.27.0
+            // (sherpa's own build): either serves both, with the same exports.
+            pickFirsts += "**/libonnxruntime.so"
+            // Dart uses the Sherpa C API; the C++ wrapper has no app consumer.
+            excludes += "lib/*/libsherpa-onnx-cxx-api.so"
             // Keep the Termux binaries byte-identical to runtime/out (their hashes are in the manifest).
-            keepDebugSymbols += listOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so")
+            keepDebugSymbols += listOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so", "**/libtawcroot.so")
         }
+        // BouncyCastle's Picnic signature tables (1.2 MB compressed): nothing here registers the PQC provider.
+        resources.excludes += listOf(
+            "org/bouncycastle/pqc/crypto/picnic/lowmcL1.bin.properties",
+            "org/bouncycastle/pqc/crypto/picnic/lowmcL3.bin.properties",
+            "org/bouncycastle/pqc/crypto/picnic/lowmcL5.bin.properties",
+        )
     }
 
     lint {
@@ -137,7 +182,16 @@ flutter {
     source = "../.."
 }
 
+// Local JVM tests need the desktop JNI library, not Android's classes.jar.
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
+}
+
 dependencies {
+    // MIT. 1.27.0 exactly: sherpa-onnx 1.13.4 (pubspec.yaml) links ORT 1.27.0's symbols.
+    // 1.23.2 crashed on Snapdragon 8 Elite with Android 16 (SME, onnxruntime#27884).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.27.0")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.27.0")
     // Bundled Chinese OCR. SDK statistics disclosed separately; initialization is opt-in per use.
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     testImplementation("junit:junit:4.13.2")
@@ -156,4 +210,16 @@ dependencies {
     // pulls in (bcprov-jdk15to18:1.81); adding jdk18on next to it duplicates every class.
     implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     implementation("androidx.webkit:webkit:1.15.0") // Apache-2.0: web islands' force dark (webview_flutter's own version)
+}
+
+if (sideBuild) {
+    val sideShortcuts = tasks.register<SideShortcuts>("sideShortcuts") {
+        source.set(file("src/main/res/xml/shortcuts.xml"))
+        suffix.set(sideSuffix)
+        outputDir.set(layout.buildDirectory.dir("generated/side-res"))
+    }
+    // Generated resources sit above main's; only release builds may be side builds.
+    androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+        variant.sources.res?.addGeneratedSourceDirectory(sideShortcuts, SideShortcuts::outputDir)
+    }
 }

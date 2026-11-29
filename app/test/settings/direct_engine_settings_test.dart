@@ -34,6 +34,10 @@ class _Bridge extends RuntimeBridge {
     if (pending case final future?) await future.future;
   }
 
+  final tawcChanges = <bool>[];
+  @override
+  Future<void> setTawcEngine(bool enabled) async => tawcChanges.add(enabled);
+
   final systemChanges = <bool>[];
   List<SystemCheckItem> systemCheck = const [SystemCheckItem(key: 'root', ok: true)];
   late final system = _SystemBridge(this);
@@ -80,8 +84,9 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  // Direct comes first; the system container switch (builds with an image) follows it.
-  SettingsSwitchTile tile(WidgetTester tester) => tester.widget<SettingsSwitchTile>(find.byType(SettingsSwitchTile).first);
+  // Direct comes first, then tawcroot; the system container switch (builds with an image) is last.
+  SettingsSwitchTile tile(WidgetTester tester) =>
+      tester.widget<SettingsSwitchTile>(find.byType(SettingsSwitchTile).first);
   SettingsSwitchTile systemTile(WidgetTester tester) =>
       tester.widget<SettingsSwitchTile>(find.byType(SettingsSwitchTile).last);
 
@@ -293,6 +298,39 @@ void main() {
     expect(tile(tester).value, isFalse);
     expect(find.text(lookupL10n(AppLocale.zhCN).phoneDirectChangeFailed), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  SettingsSwitchTile tawcTile(WidgetTester tester) =>
+      tester.widget<SettingsSwitchTile>(find.byType(SettingsSwitchTile).last);
+
+  testWidgets('tawcroot switch is off by default and turns on through the bridge', (tester) async {
+    final bridge = _Bridge();
+    await show(tester, _Runtime(const RuntimeStatus(phase: RuntimePhase.installed, tawcEngineAvailable: true)), bridge);
+    final l10n = lookupL10n(AppLocale.zhCN);
+    expect(tawcTile(tester).value, isFalse);
+    expect(tawcTile(tester).subtitle, l10n.phoneTawcHint);
+    await tester.tap(find.byType(Switch).last);
+    await tester.pumpAndSettle();
+    expect(bridge.tawcChanges, [true]);
+    expect(bridge.changes, isEmpty);
+  });
+
+  testWidgets('tawcroot switch explains a build without it and a failed start', (tester) async {
+    final l10n = lookupL10n(AppLocale.zhCN);
+    final runtime = _Runtime(const RuntimeStatus(phase: RuntimePhase.installed));
+    await show(tester, runtime, _Bridge());
+    expect(tawcTile(tester).subtitle, l10n.phoneTawcUnavailable);
+    expect(tawcTile(tester).onChanged, isNull);
+    runtime.update(
+      const RuntimeStatus(
+        phase: RuntimePhase.installed,
+        tawcEngineAvailable: true,
+        directEngineFallbackReason: 'tawcrootFailed',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tawcTile(tester).subtitle, l10n.phoneTawcFailedHint);
+    expect(tawcTile(tester).onChanged, isNotNull);
   });
 
   for (final locale in AppLocale.supported) {

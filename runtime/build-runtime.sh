@@ -22,6 +22,7 @@
 #   runtime/out/<abi>/assets/runtime/licenses/...
 #   runtime/out/<abi>/jniLibs/<abi>/lib{proot,proot-loader,talloc,android-shmem}.so
 #   runtime/out/<abi>/build-report.json                  (ELF audit, pruned files, warnings)
+#   runtime/out/<abi>/debug/<runtimeVersion>/...         (Node/ORT with DWARF; not packaged)
 #   runtime/out/manifest.json                            (index of all built ABIs)
 #
 # Idempotent: downloads are cached in runtime/.cache and verified on every run; the npm
@@ -318,11 +319,25 @@ install_dsh() {  # $1 = npm cpu, $2 = prefix dir
       PATH="$bin:$PATH" npm install "${npm_flags[@]}" --save-exact "@deepseek-ai/dsh@$DSH_VERSION" "${hoist[@]}"
     fi
     mkdir -p "$lockdir"
-    cp "$prefix/package.json" "$prefix/package-lock.json" "$lockdir/"
+    cp "$prefix/package.json" "$lockdir/"
+    cp "$prefix/package-lock.json" "$lockdir/package-lock.json.tmp"
+    mv "$lockdir/package-lock.json.tmp" "$lockdir/package-lock.json"
   fi
   local got; got="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
     "$prefix/node_modules/@deepseek-ai/dsh/package.json")"
   [[ "$got" == "$DSH_VERSION" ]] || die "installed dsh $got != $DSH_VERSION"
+}
+
+# The bridge has a separate exact lock; optional native canvas is never installed.
+install_bridge() {  # $1 = npm cpu, $2 = private npm prefix, $3 = staged bridge
+  local cpu="$1" prefix="$2" output="$3" bin; bin="$(host_npm)"
+  local source="$HERE/bridge/dsh-go-bridge"
+  rm -rf "$prefix" "$output"; mkdir -p "$prefix"
+  cp "$source/package.json" "$source/package-lock.json" "$prefix/"
+  local -a npm_flags=(); npm_prefix_flags "$cpu" "$prefix"
+  warm_npm_cache "$bin" "$source/package-lock.json"
+  PATH="$bin:$PATH" npm ci "${npm_flags[@]}" --omit=optional
+  python3 -I "$HERE/lib/bridge_dependencies.py" --prefix "$prefix" --out "$output"
 }
 
 # pnpm for the guest (zero dependencies, plain JS). Same lock-then-`npm ci` scheme as DSH; the
@@ -341,7 +356,9 @@ install_pnpm() {  # $1 = npm cpu, $2 = prefix dir
     log "npm install pnpm@$PNPM_VERSION — first run, will pin the lock"
     PATH="$bin:$PATH" npm install "${npm_flags[@]}" --save-exact "pnpm@$PNPM_VERSION"
     mkdir -p "$lockdir"
-    cp "$prefix/package.json" "$prefix/package-lock.json" "$lockdir/"
+    cp "$prefix/package.json" "$lockdir/"
+    cp "$prefix/package-lock.json" "$lockdir/package-lock.json.tmp"
+    mv "$lockdir/package-lock.json.tmp" "$lockdir/package-lock.json"
   fi
   python3 -I - "$prefix" "$PNPM_VERSION" "$PNPM_INTEGRITY" <<'PYEOF' || die "pnpm lock/install does not match the pins"
 import json, os, sys
@@ -444,9 +461,10 @@ PYEOF
   local prefix="$work/dsh-prefix"
   install_dsh "$npm_cpu" "$prefix"
   log "patching DSH (runtime/patches, pinned for $DSH_VERSION)"
-  "${PY[@]}" patch-dsh --prefix "$prefix" --dsh-version "$DSH_VERSION" --patches "$HERE/patches" \
-    --out "$work/dsh-patches.json" >&2
-  local bridge="$HERE/bridge/dsh-go-bridge"
+  "${PY[@]}" patch-dsh --prefix "$prefix" --dsh-version "$DSH_VERSION" --target android --patches "$HERE/patches" \
+    --out "$work/dsh-patches.json" --target-report "$work/dsh-patch-target.json" >&2
+  local bridge="$work/dsh-go-bridge"
+  install_bridge "$npm_cpu" "$work/bridge-prefix" "$bridge"
   local bridge_version
   bridge_version="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$bridge/package.json")"
   local pnpm_prefix="$work/pnpm-prefix"
@@ -460,8 +478,9 @@ PYEOF
       echo "$RUNTIME_REVISION $abi $DSH_VERSION $NODE_VERSION $PNPM_VERSION $UBUNTU_VERSION $COMPRESS $XZ_PRESET $XZ_THREADS $PRUNE_DEV_METADATA $SOURCE_DATE_EPOCH $RUNTIME_LAYERS"
       sha256 "$base"; sha256 "$node"; sha256 "$python"; sha256sum "${extra_debs[@]}" | cut -d' ' -f1
       sha256 "$proot_deb"; sha256 "$talloc_deb"; sha256 "$shmem_deb"
-      sha256 "$lockfile"; sha256 "$pnpm_lockfile"; sha256 "$HERE/build-runtime.sh"; sha256 "$HERE/lib/rtbuild.py"
-      (cd "$HERE" && find patches bridge boot direct session-deletion -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+      sha256 "$lockfile"; sha256 "$pnpm_lockfile"; sha256 "$HERE/lib/bridge_dependencies.py"
+      # Preserve the reviewed pre-OHOS Android identity; changed Android inputs still invalidate it.
+      python3 -I "$HERE/lib/android_recipe.py" --dsh-version "$DSH_VERSION"
     } | sha256sum | cut -c1-12 )"
   local runtime_version="${RUNTIME_REVISION}-dsh${DSH_VERSION}-node${NODE_VERSION}-ubuntu${UBUNTU_VERSION}-${inputs_sha}"
   local runtime_info

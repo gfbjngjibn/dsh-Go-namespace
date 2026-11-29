@@ -11,8 +11,9 @@ class LaunchDiagnostics {
     @Volatile var failureReason: String? = null
         private set
 
-    fun selected(direct: Boolean, fallback: String?, system: Boolean = false) {
-        selectedMode = if (direct) "direct" else if (system) "system" else "proot"
+    /** [mode]: "proot", "direct" or "tawcroot". */
+    fun selected(mode: String, fallback: String?) {
+        selectedMode = mode
         fallbackReason = fallback
     }
 

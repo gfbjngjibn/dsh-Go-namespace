@@ -66,6 +66,15 @@ class PetPushTest {
         assertFalse(p.active)
     }
 
+    @Test fun customSizeCarriesItsHeightInTheKey() {
+        assertEquals("custom:45.0", PetPush.fromMap(mapOf("state" to "idle", "size" to "custom", "bodyHeight" to 45), now).size)
+        assertEquals("custom:90.0", PetPush.fromMap(mapOf("state" to "idle", "size" to "custom", "bodyHeight" to 500.0), now).size)
+        assertEquals("medium", PetPush.fromMap(mapOf("state" to "idle", "size" to "custom"), now).size)
+        assertEquals("medium", PetPush.fromMap(mapOf("state" to "idle", "size" to "custom:45"), now).size)
+        assertEquals(45f, PetSize.dpOf("custom:45.0"))
+        assertEquals(40f, PetSize.dpOf("large"))
+    }
+
     @Test fun theLineIsDartsTextVerbatim() {
         val b = PetPush.fromMap(mapOf("bubble" to mapOf("id" to "x", "text" to "3 个对话做完了", "title" to "修复登录", "untilMs" to now + 8_000)), now).bubble!!
         assertEquals("3 个对话做完了", b.line)
@@ -100,5 +109,12 @@ class PetPushTest {
         assertEquals("一二三四…", PetPush.clean("一二三四五六", 5))
         assertEquals("🐳🐳🐳🐳…", PetPush.clean("🐳".repeat(10), 5))
         assertNull(PetPush.clean(" \n ", 5))
+    }
+
+    @Test fun chatTextKeepsItsLines() {
+        assertEquals("第一行\n第二行\n\n第三 行", PetPush.cleanLines("  第一行 \r\n\t第二行\n\n\n\n第三\t行 ", 40))
+        assertEquals("一二\n三…", PetPush.cleanLines("一二\n三四五", 5))
+        assertEquals("first\nsecond\nthird", PetPush.cleanLines("first\rsecond\r\nthird", 40))
+        assertNull(PetPush.cleanLines(" \n\r\n ", 5))
     }
 }

@@ -22,6 +22,7 @@ import '../theme/app_icons.dart';
 import 'workshop_browse.dart';
 import 'workshop_installed.dart';
 import 'workshop_mine.dart';
+import 'workshop_publish_page.dart';
 import 'workshop_report_sheet.dart';
 
 enum WorkshopTab { browse, installed, mine }
@@ -53,17 +54,32 @@ class _WorkshopScreenState extends ConsumerState<WorkshopScreen> {
         case WorkshopTab.browse:
           await ref.read(workshopCatalogProvider.notifier).refresh();
         case WorkshopTab.installed:
+          // The result on screen when the pull began; one that arrives during
+          // it is news and stays.
+          final shown = ref.read(workshopInstalledProvider).removal;
           // Updates and withdrawals come from the catalogue: ask it first, then
           // have the rows take what it brought.
           await ref.read(workshopCatalogProvider.notifier).refresh();
           if (!mounted) return;
           await ref.read(workshopInstalledProvider.notifier).refresh();
+          if (!mounted) return;
+          // The pull read the phone again. If that worked, what the rows say
+          // is current and the last uninstall's result has nothing to add.
+          final now = ref.read(workshopInstalledProvider);
+          if (now.loadError == null && identical(now.removal, shown)) {
+            ref.read(workshopInstalledProvider.notifier).acknowledgeRemoval();
+          }
         case WorkshopTab.mine:
           await refreshWorkshopMine(ref);
       }
     } finally {
       if (mounted) setState(() => _refreshing = false);
     }
+  }
+
+  Future<void> _publish() async {
+    final openMine = await WorkshopPublishPage.open(context);
+    if (mounted && openMine == true) setState(() => _tab = WorkshopTab.mine);
   }
 
   void _report(WorkshopEntry entry) => unawaited(showWorkshopReportSheet(context, entry));
@@ -103,11 +119,19 @@ class _WorkshopScreenState extends ConsumerState<WorkshopScreen> {
                 ),
               ),
             ),
-            switch (_tab) {
-              WorkshopTab.browse => WorkshopBrowseSliver(
-                onSubmit: () => setState(() => _tab = WorkshopTab.mine),
-                onReport: _report,
+            if (_tab == WorkshopTab.browse && ref.watch(workshopAvailableProvider))
+              SliverToBoxAdapter(
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: TextButton.icon(
+                    icon: const Icon(AppIcons.add),
+                    label: Text(l10n.workshopMinePublish),
+                    onPressed: () => unawaited(_publish()),
+                  ),
+                ),
               ),
+            switch (_tab) {
+              WorkshopTab.browse => WorkshopBrowseSliver(onReport: _report),
               WorkshopTab.installed => WorkshopInstalledSliver(
                 onBrowse: () => setState(() => _tab = WorkshopTab.browse),
               ),

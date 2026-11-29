@@ -10,18 +10,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
+import '../../state/app_mode_state.dart';
 import '../../state/engine_settings_state.dart';
 import '../../state/quick_panel_state.dart';
 import '../../state/settings_state.dart';
 import '../../state/table_tint_state.dart';
 import '../../state/ui_mode_state.dart';
 import '../engine_settings/namespace_copy.dart';
+import '../modes/mode_switch.dart';
 import '../engine_settings/schema_form.dart';
 import '../shell/page_frame.dart';
 import '../shell/quick_panel.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
-import '../web/local_web_screen.dart';
+import '../web/dsh_web_launcher.dart';
 import 'quick_panel_items_sheet.dart';
 import 'settings_widgets.dart';
 
@@ -49,9 +51,22 @@ class InterfacePage extends ConsumerWidget {
     final tableTint = ref.watch(tableTintProvider);
     final engine = ref.watch(engineSettingsProvider).value;
     final quickPanel = ref.watch(quickPanelProvider);
+    final startup = ref.watch(appModeProvider.select((s) => s.startup));
     return AppPage.list(
       title: l10n.hubSettingsInterface,
       children: [
+        SettingsSection(
+          title: l10n.modeSheetTitle,
+          children: [
+            SettingsSegmentTile<AppMode>(
+              key: const ValueKey('interface-startup-mode'),
+              title: l10n.modeStartup,
+              segments: [for (final m in AppMode.values) PillSegment(m, appModeShortLabel(l10n, m))],
+              selected: startup,
+              onChanged: (m) => unawaited(ref.read(appModeProvider.notifier).setStartup(m)),
+            ),
+          ],
+        ),
         SettingsSection(
           title: l10n.hubInterfaceHome,
           spot: Spots.uiMode,
@@ -90,10 +105,10 @@ class InterfacePage extends ConsumerWidget {
           children: [
             SettingsTile(
               spot: Spots.openWeb,
-              // In 网页模式 the web app is the home underneath.
+              // The active host's DSH Web; in 网页模式 it is the home underneath.
               onTap: () => mode == UiMode.web
                   ? Navigator.of(context, rootNavigator: true).popUntil((route) => route.isFirst)
-                  : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const LocalWebScreen())),
+                  : openDshWeb(context, ref),
             ),
             SettingsSwitchTile(
               spot: Spots.webPhoneLayout,

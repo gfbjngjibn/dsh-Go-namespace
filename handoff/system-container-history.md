@@ -1297,3 +1297,52 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 
 - Kotlin 全量 2291 个、0 失败（`./gradlew --offline :app:testArm64DebugUnitTest`，原因见下）。改动只有一行代码（外加三行注释），没有能在桌面上测的单元测试（要 root 起容器），靠上面的真机复现和验证。
 - **打 APK 碰到的环境问题**（和代码无关）：`~/dev/gradle-home/gradle.properties` 让 Gradle 走 `127.0.0.1:7897` 的代理，这次它连不上（直连阿里云镜像正常，用户说现在在家里的局域网，直连就行）；`bcpkix` 依赖的 `bcutil-jdk15to18:[1.81,1.82)` 是动态版本，本地元数据过期后要联网，于是 Kotlin 测试和打包都报 "Could not resolve … Repository maven2 is disabled due to earlier error"。处理：测试加 `--offline`；打包时在 `~/dev/gradle-home/init.d/` 临时放一个清掉代理系统属性的初始化脚本、在沙箱外跑 `tooling/build-apk.sh -f arm64`，打完连脚本带目录删掉，`gradle.properties` 没动。见主文档 §2。
+
+## 22. 合并上游 v1.4.1 之后（2026-11-29，第十三个会话续，用户看完结果说"先提交并推送合并"，已提交推送）
+
+用户说"我们一开始的目标是让上游更新更好合并一些，正好上游又积累了一堆更新，再来试着合一批"。`origin/main` = `85fb94a17`（v1.4.1 之后，2026-11-29 17:31）。
+
+### 上游改写了历史，先补一个 `-s ours` 合并
+
+- fetch 后 `git merge-base HEAD origin/main` 是 `ca3c4202`，不是我们合过的 `e73000e3`：`e73000e3` 已经不在上游的 `main` 里。核对结果：上游把 `ca3c4202` 之后的 1418 个提交改写了一遍，只删掉了提交信息里的 `Co-Authored-By: Claude …`（1334 个提交的信息变了，其余因父提交变了而换 SHA）；两边每个提交的树一一相同，第一个提交连 SHA 都一样；上游的 `3829be913` 就是 `e73000e3`（同一个 #1088 合并，树相同）。
+- 直接合的话，基点是 `ca3c4202`，这 1418 个"同内容不同 SHA"的提交会被当成两边各自的改动，上游在 v1.0.15 前后都动过的地方全是假冲突。所以先 `git merge -s ours 3829be913`（提交 `a67517836`，树和合并前完全相同，只在历史里记下"改写后的 3829be913 就是已合过的 e73000e3"），之后基点就是 `3829be913`，和平常合一批一样。**下次再遇到上游改写历史，照这个办法**：先找树相同的那个提交，`-s ours` 合它，再合 `origin/main`。
+
+### 规模和冲突
+
+- 上游 `3829be913..origin/main`：4167 个提交，5697 个文件，+106 万/−4.4 万行（加了 iOS、鸿蒙、tawcroot、伙伴、酒馆等）。和我们改过的文件重叠 27 个（20 个手合 + 7 个生成物）；我们新加的文件和上游新加的没有重名。
+- `git merge --no-commit origin/main`：13 个文件、29 处冲突，其余自动合并；7 个生成物按本机规则保留我们这边，合完重新生成。C 类整理起了作用：`RuntimeController.kt` 上游改了 +201/−19，只冲突 2 处，合完相对上游正好还是那几个一行的接入点。
+- 怎么合的：
+  - `MainActivity.kt`：上游把建引擎、注册插件挪进了新文件 `DshFlutterEngine.getOrCreate()`；`MainActivity` 取上游的（和上游相同），`SystemPlugin` 的注册挪到 `DshFlutterEngine` 里 `engine.plugins.add(runtime)` 的下一行。
+  - `LaunchDiagnostics.kt`：上游把 `selected()` 改成传模式字符串，整份取上游的（和上游相同），`DshProcess` 直接传 `"system"`。
+  - `DshProcess.kt`：上游加了 **tawcroot** 启动（`tawcEngine`/`tawcFailed` 参数，`tawc` 字段，优先于 Direct，也要先整理 PRoot 的 l2s 链接）。合法：`exec`（系统容器）最先定；`tawcWanted = tawcEngine && !safe && !system`，`DirectLaunch.select(…, directEngine && !system, …)`，所以选中系统容器时 tawcroot、Direct 都当没请求，也不整理 l2s；回退原因、`launchDiagnostics.selected(… else if (system) "system" …)`、日志三行照旧接上。上游在 PRoot/Direct 启动前会把 tawcroot 模拟的硬链接还原成文件（`if (!tawc && TawcrootLinks.pending(rootfs)) untangleTawcroot()`），系统容器启动时 `tawc` 是 false，也会走这一步，共享的 `/root` 里不会留下容器读不了的 tawcroot 链接。
+  - `RuntimeController.kt`：`status()` 两边都留（上游的 4 个 tawcroot 字段在前）；worker 用上游新的 `p.start(…, tawcEngine = …, tawcFailed = …)` 和多行的 `writeAgentsMd(…, nativeLocale = …)`，补回 `p.systemLaunch = system`、`systemEngine = p.system`。核对过：`onExit` 里上游的 tawcroot 回退在前、只看 `source.tawc`；启动 catch 里上游的 tawcroot 处理只看 `launched?.tawc`，和我们的系统容器分支不会同时成立。
+  - `GuestSetup.kt`：上游加了 `nativeLocale`（App 是英文时用 `AGENTS_MD_EN`）。我们的系统容器提示词靠替换中文原文，**系统容器模式下一律用中文 `AGENTS_MD`**（注释里写明），英文 App 也拿到中文提示词，但环境说明是对的。
+  - `CrashClassifier.kt`：上游给 proot 分支加了 `ENV_SHELL_EXEC_FAILED`（guest 的 `/usr/bin/env` 找不到 `/bin/sh`），留在 `!systemEngine` 里面。
+  - `GuestFiles.kt`：import、类注释两边都留；上游的 `resolve` 新加了 tawcroot 链接存储和"物理 rootfs 路径"的处理，我们的 `system` 参数仍接在 `hostOf` 上。
+  - `runtime_bridge.dart`、`diagnostics_page.dart`、`direct_engine_settings.dart` 和它的测试、`SKILL.md`、`docs/guide/README.md`：两边都留（上游的在前）；设置页的开关顺序是 Direct、tawcroot、系统容器，类注释改成三种都写，顺带删掉早已不存在的"命名空间启动"那半句。
+- **git 没报冲突、但消失了的改动**：上游自己也把 proot 换成了 `5.1.107.102`，所以 `build-runtime.sh` 只剩 source 那 3 行，`test_input_store.py` 和上游相同。`AndroidManifest`、`PhoneBridge`、`PhoneGuest`、`DshService`、`engine_screen.dart`、`ProcessLaunchGuardTest` 自动合并，相对上游的改动行数和合并前完全一样。
+- 合完：要手合的上游文件 21 → **19** 个（+310/−29），另有 7 个生成物。
+
+### 环境上踩到的坑（和代码无关）
+
+- **pub 镜像会改版本**：`env.sh` 设了 `PUB_HOSTED_URL=https://pub.flutter-io.cn`，而上游的 `pubspec.lock` 记的是 pub.dev。`flutter analyze`/`test`/`build` 里隐式的 `pub get` 看到源不一样就重新解析，这次把 `android_file_picker` 从锁定的 2.1.2 升到了 2.2.2，Kotlin 编译不过（`Unresolved reference 'LostDataStore'`），`flutter analyze` 也多出 36 条 riverpod 弃用提示。处理：`git checkout -- app/pubspec.lock` 还原，之后所有 flutter 命令都 `unset PUB_HOSTED_URL`（直连 pub.dev，用户在家里能直连）、`flutter pub get --enforce-lockfile`，并删掉旧版本留下的 `app/build/android_file_picker`。以前构建后只是锁文件里的源地址被改，版本没变，这次是第一次碰到版本被改。
+- **Gradle 代理**：同 §21，`gradle-home` 的 `127.0.0.1:7897` 连不上；上游新加的依赖（如 `onnxruntime-android:1.27.0`）本地没有缓存，`--offline` 也不行，只能在线。照 §21 临时放清代理的初始化脚本、沙箱外跑，全部构建完删掉了（`init.d` 目录也删了）。
+- **伙伴素材包**：上游 11-19 起 `build-apk.sh` 打 release 包时要求有授权的 Live2D 素材包 `whale-girl.zip`（不在仓库里，`.gitignore` 挡着，发版机从 `~/keys/dsh-go/` 取），没有就报错。我们一直没有它（以前的脚本不检查，包里也从来没有），这次加 `--no-companion`。桌宠的图（`pets/deepy-whale`、上游新加的 `pets/whale-girl`）在仓库里，照常打进包。
+- 运行时要重建：DSH、Node 版本没变，但引擎补丁（`pins.json` +1723 行）和 `rtbuild.py` 大改。`runtime/build-runtime.sh arm64-v8a` 沙箱外跑通（国内镜像直连）：运行时 `r15-…-5e373c61f146`，系统镜像 `s1-…-9f6b099edbf4`（设备上已解压的镜像不会被替换），launcher 仍是 `d37e6799…`。`build-apk.sh` 现在还会按钉死的 tawc 提交编 `libtawcroot.so`，这次编出来了。
+
+### 验证
+
+- 本机：Kotlin 全量 **2525** 个、0 失败（上游新增 234 个；我们的 `SystemModeTest` 4、`SystemContainerTest` 15、`GuestFilesSystemTest` 3、`SystemCheckTest` 6、`PhoneBridgeContainerTest` 1、`ProcessLaunchGuardTest` 14 都在）；`flutter analyze` No issues found；Dart `test/settings/direct_engine_settings_test.dart test/engine test/runtime test/diagnostics` 629 个全过；`python3 -m unittest discover -s runtime/tests` 137 个过（跳过 1）；`l10n_merge --check`（80 parts、9080 keys）、`guide_sync --check`（40 个文件）过。
+- APK **11291920（1.4.1）**，sha256 `a7433a0c…5c2b`，332.7 MB，`--no-companion`，含 `libtawcroot.so`、`libdshns.so`、新运行时。
+- 真机（用户让"平板你直接用，先备份再装"）：
+  1. 停引擎，引擎页「备份系统容器」→ `dsh-system-20261129-192624.tar.gz`（2578 MB，101 秒；11-12 那份是 813 MB）。备份会停容器，所以**"容器开着时升级运行时"这次还是没测到**。
+  2. 装 APK，打开 App：`upgrading engine; preserving installed Linux system and user tools`，运行时 13 秒就绪；容器开机、bridge 绑网关、`launch method: system`、引擎监听、跑满 2 分钟；relay 从 `10.213.0.2` 连上网关；无障碍服务仍绑定；容器里 `systemctl is-system-running` = running、0 个失败单元、时区 CST，`/etc/dsh-app/runtime.json` 是新的（bridge `0.4.0`）。
+  3. 回退入口二（容器的 `/usr/bin/env` 临时改名）→ `system container launch failed ([dshns] exec /usr/bin/env: …)` → 下一种方式是上游默认开着的 **tawcroot**，它要先整理 l2s 链接，整理到 `usr/lib/aarch64-linux-gnu/libcurl.so.4` 时 `AccessDeniedException`（见下一节）→ `launch method: proot`、引擎起来。改回、诊断页重新打开「系统容器启动」（检查全部满足；诊断页三个开关和提示都正常）→ 回到 `system`。
+  4. 常驻通知的「退出」→ 引擎退出码 0 → `system container stopped` → App 约 2 秒后没了；重新打开 App，容器开机、`system`、relay 连上。
+- 没测：入口一（容器起不来，代码没变）、入口三；引擎页的「退出」（上一轮测过，这次只换了插件注册的位置，`dsh/system` 通道的 `check`/`setEngine` 已经用到）；tawcroot 真正跑起来（被下一节的问题挡住）。
+
+### 遗留（没改，记下）
+
+- **proot rootfs 里有 2 个 App 碰不了的符号链接**：`usr/lib/aarch64-linux-gnu/libcurl.so.4` 等，标签是不带分类的 `app_data_file:s0`（root/ksu 域建的；日期是 10-13 的包时间戳，多半是很早以前"命名空间启动"时以 root 在 proot rootfs 里装过 libcurl）。App 对符号链接要求级别完全相等，所以 tawcroot/Direct 前的 l2s 整理每次都在这里失败、退回兼容启动（功能不受影响，只是 tawcroot 在这台平板上用不了）。整个 proot rootfs 里不带分类的条目：`usr` 24（其中符号链接 2）、`etc` 1、`var` 92、`opt` 105、`root` 16604（容器写的，没有符号链接）。修法：root 对那 2 个链接 `restorecon`（同 §17/§18 对 `/etc/localtime` 的做法）。要不要修由用户定。
+- 系统容器刚失败过、改用 tawcroot 启动成功时，回退原因是 `systemFailed`，上游 tawcroot 开关的提示只看"开着、有回退原因"，会显示"这次用了兼容启动"，不准。只在这个状态下出现。
+- 英文 App 下系统容器模式用中文提示词（见上）。

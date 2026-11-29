@@ -8,7 +8,14 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.os.Handler
+import android.os.Looper
+import io.github.ccch1mneyyy.dsh_app.phone.DiagnosticsTool
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import android.provider.Settings
+import io.github.ccch1mneyyy.dsh_app.MainActivity
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -32,7 +39,12 @@ class RuntimePlugin :
     private var sink: RuntimeController.EventSink? = null
     private var activity: ActivityPluginBinding? = null
     private var pendingStorageResult: MethodChannel.Result? = null
+    private var pendingLocationResult: (() -> Unit)? = null
+    private var remoteCoarseRequested = false
+    private val protection get() = AndroidBackgroundProtection.get(appContext)
     private var managedSkillOwner: ManagedSkillOwner? = null
+    @Volatile private var diagnosticsAttached = false
+    private val diagnosticsRefresh: () -> Boolean = { refreshDiagnostics() }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
@@ -40,17 +52,44 @@ class RuntimePlugin :
         managedSkillOwner = controller.attachManagedSkillOwner()
         methods = MethodChannel(binding.binaryMessenger, "dsh/runtime").also { it.setMethodCallHandler(this) }
         events = EventChannel(binding.binaryMessenger, "dsh/runtime/events").also { it.setStreamHandler(this) }
+        diagnosticsAttached = true
+        controller.attachDiagnosticsRefresh(diagnosticsRefresh)
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        diagnosticsAttached = false
+        controller.detachDiagnosticsRefresh(diagnosticsRefresh)
         managedSkillOwner?.let { owner ->
             controller.detachManagedSkillOwner(owner)
         }
         managedSkillOwner = null
+        protection.setTurnRunning(false)
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
         sink?.let { controller.removeSink(it) }
         sink = null
+    }
+
+    /** Called only by a bridge worker; Flutter remains free to collect and publish on main. */
+    private fun refreshDiagnostics(): Boolean {
+        if (!diagnosticsAttached || Looper.myLooper() == Looper.getMainLooper()) return false
+        val done = CountDownLatch(1)
+        val success = AtomicBoolean(false)
+        Handler(Looper.getMainLooper()).post {
+            if (!diagnosticsAttached) done.countDown()
+            else try {
+                methods.invokeMethod("refreshDiagnostics", null, object : MethodChannel.Result {
+                    override fun success(result: Any?) {
+                        success.set(diagnosticsAttached && result == true)
+                        done.countDown()
+                    }
+                    override fun error(code: String, message: String?, details: Any?) { done.countDown() }
+                    override fun notImplemented() { done.countDown() }
+                })
+            } catch (_: RuntimeException) { done.countDown() }
+        }
+        if (!done.await(15, TimeUnit.SECONDS)) throw DiagnosticsTool.Failure("diagnostics_timeout")
+        return success.get()
     }
 
     // ActivityAware
@@ -67,6 +106,7 @@ class RuntimePlugin :
     override fun onDetachedFromActivity() {
         activity?.removeRequestPermissionsResultListener(this)
         activity = null
+        finishLocationRequest()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -75,7 +115,8 @@ class RuntimePlugin :
             "publishDiagnostics" -> {
                 val markdown = call.argument<String>("markdown")
                 val manual = call.argument<Any?>("manual") == true
-                result.success(if (markdown == null || markdown.length > 256 * 1024) null else controller.publishDiagnostics(markdown, manual = manual))
+                result.success(if (markdown == null || markdown.length > 256 * 1024) null else controller.publishDiagnostics(markdown, manual = manual,
+                    collectedAt = call.argument<Any?>("collectedAt"), sections = call.argument<Any?>("sections")))
             }
             "installManagedSkill" -> {
                 val owner = managedSkillOwner
@@ -160,12 +201,27 @@ class RuntimePlugin :
                     result.error("launch_method_unavailable", error.message, null)
                 }
             }
+            "setTawcEngine" -> {
+                try {
+                    controller.setTawcEngine(call.argument<Boolean>("enabled") == true)
+                    result.success(null)
+                } catch (error: IllegalStateException) {
+                    result.error("launch_method_unavailable", error.message, null)
+                }
+            }
             "failureLog" -> result.success(controller.failureLog())
             "batteryExempt" -> {
                 val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
                 result.success(pm.isIgnoringBatteryOptimizations(appContext.packageName))
             }
             "requestBatteryExempt" -> result.success(requestBatteryExempt())
+            "backgroundProtection" -> result.success(protection.status())
+            "setBackgroundProtection" -> setBackgroundProtection(call, result)
+            "openBackgroundProtectionSettings" -> result.success(openBackgroundProtectionSettings())
+            "turnRunning" -> {
+                protection.setTurnRunning(call.argument<Boolean>("running") == true)
+                result.success(null)
+            }
             "backgroundSettings" -> result.success(
                 mapOf(
                     "vendor" to VendorSettings.vendorOf(Build.MANUFACTURER, Build.BRAND),
@@ -258,7 +314,74 @@ class RuntimePlugin :
         )
     }
 
+    private fun setBackgroundProtection(call: MethodCall, result: MethodChannel.Result) {
+        val locationEnabled = call.argument<Boolean>("locationEnabled")
+        protection.setEnabled(call.argument<Boolean>("audioEnabled"), locationEnabled)
+        val host = activity?.activity
+        if (locationEnabled != true || protection.hasCoarseLocation() || host == null) {
+            result.success(protection.status())
+            return
+        }
+        requestCoarseLocation(host, { result.success(protection.status()) }, { result.error(it, null, null) })
+    }
+
+    /** Called by a foreground settings action, never by a preference update or the service. */
+    internal fun requestRemoteLocation(result: MethodChannel.Result) {
+        val host = activity?.activity ?: return result.success(false)
+        if (!MainActivity.inForeground || pendingLocationResult != null) return result.success(false)
+
+        fun isReady() = protection.hasBackgroundLocation() && protection.locationEnabledInSystem
+        val hasCoarse = protection.hasCoarseLocation()
+        val hasBackground = protection.hasBackgroundLocation()
+        if (isReady()) return result.success(true)
+        if (hasCoarse || remoteCoarseRequested && !host.shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            // Launching settings does not mean permission has already been granted.
+            openLocationSettings(host, locationDisabled = hasBackground)
+            return result.success(false)
+        }
+        requestCoarseLocation(host, {
+            remoteCoarseRequested = true
+            result.success(isReady())
+        }, { result.success(false) })
+    }
+
+    private fun requestCoarseLocation(host: Activity, onFinished: () -> Unit, onError: (String) -> Unit) {
+        // With target 28, the system may offer background access as part of the coarse request.
+        // Otherwise the user can grant it separately in the app's system settings.
+        if (pendingLocationResult != null) return onError("location_request_pending")
+        pendingLocationResult = onFinished
+        try {
+            host.requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), LOCATION_REQUEST)
+        } catch (_: RuntimeException) {
+            pendingLocationResult = null
+            onError("location_request_failed")
+        }
+    }
+
+    private fun finishLocationRequest() {
+        val pending = pendingLocationResult ?: return
+        pendingLocationResult = null
+        protection.refresh()
+        pending()
+    }
+
+    private fun openBackgroundProtectionSettings(): Boolean {
+        val host = activity?.activity ?: return false
+        return openLocationSettings(host, protection.status()["error"] == AndroidBackgroundProtection.LOCATION_DISABLED)
+    }
+
+    private fun openLocationSettings(host: Activity, locationDisabled: Boolean): Boolean {
+        val intent = if (locationDisabled) {
+            Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+        } else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${appContext.packageName}"))
+        return runCatching { host.startActivity(intent) }.isSuccess
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray): Boolean {
+        if (requestCode == LOCATION_REQUEST) {
+            finishLocationRequest()
+            return true
+        }
         if (requestCode != STORAGE_REQUEST) return false
         pendingStorageResult?.success(PhoneStorage.status(appContext))
         pendingStorageResult = null
@@ -280,5 +403,6 @@ class RuntimePlugin :
 
     companion object {
         private const val STORAGE_REQUEST = 0x5d5
+        private const val LOCATION_REQUEST = 0x5d9
     }
 }

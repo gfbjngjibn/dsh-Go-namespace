@@ -12,6 +12,7 @@ import '../../share_code/plugin_share.dart' show sharedPluginFromBundle;
 import '../../state/plugin_config/plugin_config_state.dart';
 import '../../links/plugin_links.dart' show marketPluginLink;
 import '../../state/plugins_state.dart';
+import '../../state/runtime_capabilities_state.dart';
 import '../../update/version.dart';
 import '../common/app_sheet.dart';
 import '../common/list_page_row.dart';
@@ -21,6 +22,7 @@ import '../share_code/plugin_share_sheet.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'config/plugin_config_entries.dart';
+import 'market_disclaimer.dart';
 import 'market_widgets.dart';
 import 'plugin_reload_action.dart';
 import 'native/native_plugin_section.dart';
@@ -32,9 +34,13 @@ import 'seats/plugin_web_places.dart';
 
 /// Market entry detail and the install confirmation: what it is, where it
 /// comes from, the trust warning, live progress and the one primary action.
-Future<void> showMarketPluginSheet(BuildContext context, MarketEntry entry) {
+Future<void> showMarketPluginSheet(BuildContext context, MarketEntry entry) async {
   final ownerRoute = ModalRoute.of(context);
-  return showAppSheet<void>(
+  final container = ProviderScope.containerOf(context, listen: false);
+  if (container.read(marketDisclaimerProvider).value != true) {
+    if (!await container.read(marketDisclaimerProvider.notifier).confirm(context) || !context.mounted) return;
+  }
+  await showAppSheet<void>(
     context,
     heightFactor: 0.88,
     builder: (_) => SheetNavigator(
@@ -237,7 +243,15 @@ class MarketPluginSheet extends ConsumerWidget {
           top: false,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-            child: _primaryAction(context, host, status, job, installed, needsApp),
+            child: _primaryAction(
+              context,
+              host,
+              status,
+              job,
+              installed,
+              needsApp,
+              ref.watch(marketInstallRefusedProvider),
+            ),
           ),
         ),
       ],
@@ -251,6 +265,7 @@ class MarketPluginSheet extends ConsumerWidget {
     PluginInstallJob? job,
     PluginBundle? installed,
     AppVersion? needsApp,
+    bool installRefused,
   ) {
     final l10n = context.l10n;
     final plugin = entry.plugin;
@@ -279,15 +294,20 @@ class MarketPluginSheet extends ConsumerWidget {
       child: Text(l10n.hubPluginManage),
     );
     // Nothing to install or update from here: manage what is there.
-    if (manageable && (status == MarketInstallStatus.installed || host.safeMode || !host.canInstall)) {
+    if (manageable &&
+        (status == MarketInstallStatus.installed || host.safeMode || (!host.canInstall && !installRefused))) {
       return manage();
     }
-    // Listed, but this app is too old for it: shown, not installed.
-    if (needsApp != null) {
+    // Listed, but this app is too old for it or the engine takes no market
+    // installs: shown, not installed.
+    final barred = needsApp != null
+        ? l10n.marketNeedsApp(needsApp.name)
+        : (installRefused ? l10n.marketInstallRefused : null);
+    if (barred != null) {
       final reason = FilledButton(
         style: FilledButton.styleFrom(minimumSize: size),
         onPressed: null,
-        child: Text(l10n.marketNeedsApp(needsApp.name), maxLines: 1, overflow: TextOverflow.ellipsis),
+        child: Text(barred, maxLines: 1, overflow: TextOverflow.ellipsis),
       );
       if (!manageable) return reason;
       return Row(
@@ -393,11 +413,28 @@ class BundleSheet extends ConsumerWidget {
     final configSource = ref.watch(pluginConfigProvider);
     final config = configSource.value;
     final configurable = bundleSettingsRows(bundle, config);
-    // Every plugin with fields gets its native page; a third-party one
-    // without any keeps its config seat (an island page, or DSH Web).
+    // Native forms cover their own rows, not a sibling's custom config page.
+    final configuredRows = {for (final row in configurable) row.rowId};
     final configSeat = PluginSeat(slot: Slots.bundleConfig, placement: SeatPlacement.row, package: bundle.name);
-    final configSeated =
-        !bundle.official && !gone && configurable.isEmpty && !ref.watch(seatPlanProvider(configSeat.request)).isEmpty;
+    final configSeats = <PluginSeat>[];
+    if (!bundle.official && !gone && bundle.enabled) {
+      if (configurable.isEmpty && !ref.watch(seatPlanProvider(configSeat.request)).isEmpty) {
+        configSeats.add(configSeat);
+      } else {
+        for (final row in bundle.rows) {
+          if (configuredRows.contains(row.rowId)) continue;
+          final seat = PluginSeat(
+            slot: Slots.rowConfig,
+            placement: SeatPlacement.row,
+            package: bundle.name,
+            cell: '${bundle.name}#${row.rowId}',
+          );
+          if (ref.watch(seatPlanProvider(seat.request)).visible.any((item) => !item.occupant.inferred)) {
+            configSeats.add(seat);
+          }
+        }
+      }
+    }
 
     // Local installs can't be shared; a market entry adds the picture card.
     final shareable = !gone && sharedPluginFromBundle(bundle) != null;
@@ -464,7 +501,7 @@ class BundleSheet extends ConsumerWidget {
                         icon: AppIcons.power,
                         title: l10n.commonEnable,
                         onTap: () => unawaited(togglePluginBundle(context, bundle, !bundle.enabled)),
-                        trailing: Switch(
+                        trailing: Switch.adaptive(
                           value: bundle.enabled,
                           onChanged: (v) => unawaited(togglePluginBundle(context, bundle, v)),
                         ),
@@ -503,7 +540,7 @@ class BundleSheet extends ConsumerWidget {
                   ),
                 ),
               if (!gone) PluginReloadAction(bundle: bundle),
-              if (configSeated) ...[
+              if (configSeats.isNotEmpty) ...[
                 // A third-party plugin's own config page in DSH Web: its
                 // schema form, its island page, or the way to DSH Web.
                 const SizedBox(height: 16),
@@ -515,10 +552,11 @@ class BundleSheet extends ConsumerWidget {
                     if (configSource.isLoading && !configSource.hasValue)
                       ListPageRow(icon: AppIcons.configure, title: l10n.commonSettings, meta: l10n.pluginsLoading)
                     else
-                      configSeat,
+                      ...configSeats,
                   ],
                 ),
-              ] else if (configurable.isNotEmpty) ...[
+              ],
+              if (configurable.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 ListPageCard(
                   margin: EdgeInsets.zero,
@@ -607,6 +645,13 @@ class BundleSheet extends ConsumerWidget {
           child: Text(l10n.hubPluginSafeModeInstall),
         );
       }
+      if (host.installRefused) {
+        return FilledButton(
+          style: FilledButton.styleFrom(minimumSize: size),
+          onPressed: null,
+          child: Text(l10n.marketInstallRefused, maxLines: 1, overflow: TextOverflow.ellipsis),
+        );
+      }
       if (!host.canInstall) {
         return FilledButton.icon(
           style: FilledButton.styleFrom(minimumSize: size),
@@ -638,6 +683,13 @@ class BundleSheet extends ConsumerWidget {
         style: FilledButton.styleFrom(minimumSize: size),
         onPressed: null,
         child: Text(l10n.hubPluginSafeModeRemove),
+      );
+    }
+    if (host.installRefused) {
+      return FilledButton(
+        style: FilledButton.styleFrom(minimumSize: size),
+        onPressed: null,
+        child: Text(l10n.harmonyPluginRemoveRefused, maxLines: 1, overflow: TextOverflow.ellipsis),
       );
     }
     if (!host.canInstall) {
