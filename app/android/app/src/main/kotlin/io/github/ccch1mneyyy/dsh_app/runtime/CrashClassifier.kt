@@ -104,8 +104,11 @@ object CrashClassifier {
         Regex("^Error \\[ERR_MODULE_NOT_FOUND]: Cannot find module ['\"].*/opt/dsh-go/direct/(?:preload|dns|paths|processes|modules)\\.mjs['\"].*$"),
         Regex("^DshDirectModuleIdentityError: this file needs compatible launch; stop the engine and turn off Direct engine$"),
     )
-    /** dshns exec's own failure line (no container, a namespace it cannot enter); not its PID note. */
-    private val SYSTEM_FAILED = Regex("^\\[dshns] (?!exec pid=|join ).+")
+    /**
+     * dshns exec's own failure line (no container, a namespace it cannot enter); not its PID note,
+     * nor its `[net]` lines (the relay's "forwarding" note printed on every launch).
+     */
+    private val SYSTEM_FAILED = Regex("^\\[dshns] (?!exec pid=|join |\\[net] ).+")
     /**
      * 128 + SIGSYS: Android's seccomp filter killed the direct loader or node for a
      * syscall it forbids (glibc's `access` on x86_64). The kill prints nothing.

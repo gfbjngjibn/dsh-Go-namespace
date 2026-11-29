@@ -12,8 +12,10 @@
 - **第九个会话（2026-11-10 晚）做了 §6 第 1 步**：在 App 的新对话里，agent 没被提醒就用 `su - ubuntu` 跑了 PostgreSQL 的 `initdb`（数据放 `/home/ubuntu`、自己处理了属主），也真调通了一次 `mcp__phone__screen`。新发现：`su -` 会丢掉 App 传进来的 `TZ`。按用户的决定改成**容器时区跟随手机**（§1、§4），APK 11102106 真机验过。中间我在设备上对 App 数据目录跑了一次递归 `grep`，把平板搞到内核 OOM 崩溃重启（§2 那条警告），存储下次启动时自动重放了日志，没有损失。详情在历史 §13、§14。代码、测试、文档和 `trace.sh` 在提交 `7c717ce` 里。测试用的 PostgreSQL 已清掉，三个测试对话留在 App 里。
 - **合并上游已完成、已提交并推送（2026-11-12，第十到十二个会话）**：本机验证全过（Kotlin 2288 个、`flutter analyze`、生成物检查、Python 测试；Dart 的失败项和上游逐一相同）。APK 11121729（1.0.15）真机回归过了：运行时升级、系统容器、agent 端到端、启动失败自动回退（三处入口里的第一处）、兼容启动、容器开着时上游的 `killStrays()` 关卡（工作区索引救援两个方向）、「退出 DSH Go（含容器）」（引擎页和常驻通知各一次，重新打开 App 后都回来了）。怎么合的、各处的取舍见历史 §16、§17，收尾见 §18。
 - **合并之后改了时区（已提交并推送，紧跟在合并提交之后）**：用户定改，`followTimezone` 遇到容器建的 `/etc/localtime`（App 读不了、换不掉）时经 root `restorecon` 再试一次；`/etc/timezone` 写成 0644（以前是 0600，`ubuntu` 读不了）。单元测试和真机都过了（APK 11121848），见 §4「时区」、历史 §18 末尾。
-- **减少和上游冲突的整理（第十二个会话，2026-11-12 晚到 11-13，已提交、没推送；下一步 C 类见 §6 第 0b 条）**：本机合并配置（rerere、生成物取我们这边，§2）+ 把系统容器的文案、Android 字符串、指南、测试、系统镜像构建搬进我们自己的文件（§4、§6 第 0 条）。产物逐字节相同；测试、完整构建、真机（APK 11130005）都验过，见历史 §19。要手合的上游文件从 39 个降到 22 个（另有 7 个生成物）。
-- 平板当前（2026-11-13）：**APK 11130005（1.0.15 + 时区修改 + 上面的整理，运行时 `r15-dsh0.2.2-rc.1…2caa7df10841`）**，引擎在系统容器里跑，用原工作区索引（第十二个会话切过一次救援索引又切回，救援索引留在磁盘上）；装之前用 App 做了备份 `dsh-system-20261112-174714.tar.gz`（813 MB）。以下是装之前的记录：APK 11102027；容器是备份 Y 恢复的（`/home` 在存储上），装着 docker.io 和 podman（各有一个 alpine）；引擎在容器里（3080），手机操控 relay 连着，无障碍服务绑定着；Docker 接管开。`Download/DSH-Go/backups` 里有 11-07 14:46 的一份和 11-10 的两份（X 15:14 旧格式、Y 15:26 新格式），都含对话和 API 配置，要不要删由用户决定。
+- **减少和上游冲突的整理（第十二个会话，2026-11-12 晚到 11-13，提交 `8f4c2075`，没推送）**：本机合并配置（rerere、生成物取我们这边，§2）+ 把系统容器的文案、Android 字符串、指南、测试、系统镜像构建搬进我们自己的文件（§4、§6 第 0 条）。产物逐字节相同；测试、完整构建、真机（APK 11130005）都验过，见历史 §19。要手合的上游文件从 39 个降到 22 个（另有 7 个生成物）。
+- **C 类（第十三个会话，2026-11-13 凌晨）：做完、验完，没提交，等用户开新对话让 Fable 审**。`RuntimeController`、`DshProcess`、`PhoneBridge`、`RuntimePlugin`、`runtime_bridge.dart` 里的系统容器代码收进了 4 个新文件（`runtime/SystemEngine.kt`、`runtime/SystemPlugin.kt`、`phone/ContainerGateway.kt`、`lib/runtime/system_container_bridge.dart`），`PhoneControl.kt`、`RuntimePlugin.kt` 回到和上游完全相同；唯一的行为改动是**容器在 phone bridge 之前启动**（§4）。要手合的上游文件 22 → 21 个，其中的改动 +764/−58 → +318/−40。本机测试、APK 11130133 真机回归都过了（两处启动失败回退都在真机上触发过）；回归中发现一个老问题（`CrashClassifier.SYSTEM_FAILED` 把每次都打印的 `[dshns] [net] forwarding` 行也算成启动失败），用户说改，已改、单元测试过，2026-11-29 也在真机上确认了（历史 §21）。改动都在工作区（未暂存 + 4 个未跟踪的新文件）。详情见历史 §20。
+- **Fable 审过了（2026-11-29，历史 §21）**：结论是有条件合并。审出一个回归 R1：容器先于 overlay 启动后，全新的 rootfs（reset 后重装，或运行时还没装就先打开开关）里还没有 `opt/dsh-app`，`dshns` 跳过这个绑定，引擎读不到 `--patch` 文件、反复失败，最后进安全模式。**已修**：`SystemEngine.prepare()` 在启动容器前先建好这个目录，一行。修之前在真机上复现过、修之后验证过（APK 11291841），`CrashClassifier` 的修改也在真机上确认了（审查的两条条件都满足）。**仍然没提交**，提交、推送由用户定。
+- 平板当前（2026-11-29）：**APK 11291841（1.0.15 + 时区修改 + A/B 整理 + 未提交的 C 类和 R1 修复，运行时 `r15-dsh0.2.2-rc.1…2caa7df10841`）**，引擎在系统容器里（不在安全模式），「接管 Docker 配置」开、「局域网访问容器」关。之前是 APK 11130133、11130005，引擎在系统容器里跑，用原工作区索引（第十二个会话切过一次救援索引又切回，救援索引留在磁盘上）；装之前用 App 做了备份 `dsh-system-20261112-174714.tar.gz`（813 MB）。以下是装之前的记录：APK 11102027；容器是备份 Y 恢复的（`/home` 在存储上），装着 docker.io 和 podman（各有一个 alpine）；引擎在容器里（3080），手机操控 relay 连着，无障碍服务绑定着；Docker 接管开。`Download/DSH-Go/backups` 里有 11-07 14:46 的一份和 11-10 的两份（X 15:14 旧格式、Y 15:26 新格式），都含对话和 API 配置，要不要删由用户决定。
 
 ## 1. 用户已经拍板的决定
 
@@ -41,6 +43,7 @@
 - USB 是用户手动挂给 WSL 的，开始前先 `~/android-sdk/platform-tools/adb devices` 确认设备在。
 - **在设备上用 root 执行命令要写成 `adb shell su <<'EOF' ... EOF`**。`adb shell su -c 'a; b'` 只有 a 以 root 运行。
 - 工具链：`source ~/dev/env.sh`，内含 JDK17、Flutter 3.47.7、`ANDROID_HOME=~/android-sdk`、`GRADLE_USER_HOME=~/dev/gradle-home`。用户的 `~/.gradle` 代理失效且缓存损坏，**不要用它**。
+- **Gradle 代理**：`~/dev/gradle-home/gradle.properties` 里设了 `127.0.0.1:7897` 的代理；在家里的局域网它连不上，而直连镜像是通的（用户："现在的环境是我的家庭局域网，你应该能直连任何源"）。平时有本地缓存不碍事，但 `bcpkix` 依赖的 `bcutil-jdk15to18:[1.81,1.82)` 是动态版本，元数据过期后要联网，就会报 "Could not resolve … Repository maven2 is disabled due to earlier error"。Kotlin 测试加 `--offline` 就行；打 APK 时在 `~/dev/gradle-home/init.d/` 临时放一个清掉 `http(s).proxyHost/Port`、`http.nonProxyHosts` 系统属性的初始化脚本，在沙箱外跑 `build-apk.sh`，打完连目录一起删掉（2026-11-29 这样做过，`gradle.properties` 没动）。
 - 构建：`tooling/build-apk.sh -f arm64`，增量约 3 分钟，结束后 `git checkout app/pubspec.lock`（构建会把镜像地址改成国内源）。APK 约 310 MB（含 99 MB 系统镜像；2026-11-07 前是 347 MB / 134 MB）。
 - 安装：`adb install` 在 ColorOS 上会卡住。改用 `adb exec-in "cat > /data/local/tmp/dshgo-<构建号>.apk" < apk`（346 MB 约 2 秒），两边 `sha256sum` 对上后在 su 里执行 `pm install -r -t` 并删除临时文件。
 - `adb push` 经常**整个卡死**（第五个会话连续两次）；被中断的 push 之后还可能把目标文件删掉（连同后来用别的方式写进去的同名文件），所以换个文件名、用上面的 `exec-in`。不要重启 adb 服务（会丢掉 USB 权限，要用户用 root 重新拉起）；不要用 `pkill -f "adb push"`，它会把发起它的那条 shell 命令一起杀掉。
@@ -58,6 +61,9 @@
 - Git：这是用户自用的分叉，推到用户自己的 fork（公开）：远端 `fork` = https://github.com/gfbjngjibn/dsh-Go-namespace ，分支 `system-container`；`origin` 是上游，**绝不推送**。本仓库的 git 配置（只在本仓库）：`user.name gfbjngjibn`，`user.email 74477599+gfbjngjibn@users.noreply.github.com`（**不要用用户的真实邮箱**），`credential.helper` 是 Windows 的 Git Credential Manager。推送要在 Bash 沙箱外执行。只在用户要求时提交、推送；只暂存明确路径。已推送的提交见 §0。
   - 第一次推送时带了用户的真实邮箱（提交 `30425e7`），已改成 noreply 并 force-push，但 GitHub 仍能按 SHA 查到这个旧提交。**用户决定不处理（2026-11-03："那个邮箱的事情不用管了"），不要再提起，也不要建议联系 GitHub Support 或删 fork**；新提交照样只用 noreply 邮箱。
 - 界面自动化：`uiautomator dump` 能拿到 Flutter 的语义节点（文字和坐标），比截图可靠。脚本在 `runtime/container/tests/`（`ui.py`、`sw.py`、`stop-engine.sh`、`restart-engine.sh`）。**按钮一律按整段文字精确匹配（`ui.py tapx`）或按开关的 checkable 节点去点**：子串匹配会命中整个区块、点在区块中心（第七个会话就这样误关过「接管 Docker 配置」）。
+  - 引擎页系统容器区块里的按钮（「停止容器」等）节点文字带着副标题，`tapx` 精确匹配不上，要按 dump 出来的坐标点；滚到页面顶部附近时，按钮的上半截会被顶栏盖住，点上去没反应，要先往回滚一点。在页面上滚动要从左边空白处划（`input swipe 400 2200 400 400`），在日志区里划只会滚日志。诊断页的「系统容器启动」从关切到开会弹出检查页，`sw.py` 最后一步找不到开关是正常的，往下滚找「开启」。
+  - 引擎进了安全模式后，引擎页「启动」区块里有「恢复正常模式」（区块节点本身可点、里面还嵌着两个开关，要看截图按坐标点那一行），点了会弹确认框，再点框里的「恢复正常模式」才会正常启动；打开 App 时的自动启动仍走安全模式。
+  - 查 relay 有没有连上网关：`/proc/net/tcp6` 里找 `:<端口的四位十六进制>`（用 `printf '%04X'` 算，别手算），本地地址 `…0100D50A`、对端 `…0200D50A`、状态 `01` 就是连上了。
   - **agent 在用手机操控时不要 `uiautomator dump`**（`ui.py` 的每个子命令都会 dump）：dump 会把 App 的无障碍服务断开约 1 秒，App 当成停止请求，那一轮被中止（第九个会话就这样断过一次）。发完消息用 `runtime/container/tests/trace.sh` 从会话记录看 agent 做了什么，这一轮结束后再 dump。
   - 给 agent 发消息只能用 ASCII（`adb shell input text`，空格写 `%s`）：用英文写，末尾加 "Please reply in Chinese."。做法见 `runtime/container/tests/README.md`。
 - 测试：
@@ -139,8 +145,12 @@
 
   复制失败也是启动失败，原件不动，下次重来。
 - **镜像**：`runtime/container/system_image.py image`（由 `runtime/container/build-system.sh` 调；deb 和 tar 成员的小工具从上游的 `rtbuild.py` 导入，镜像条目和写 tar 是自己的，保留属主），以 LXC noble rootfs 为基础，不带 apt 索引；额外的 deb（`git` 的闭包）锁在 `runtime/container/locks/`，解析时在子 shell 里换掉 `LOCKS`、`UBUNTU_EXTRA` 复用上游的 `ubuntu_extra_debs`。`runtime/build-runtime.sh --system-only arm64-v8a` 约 1 分钟。当前镜像 `s1-ubuntu-noble-20261018_1335-3b39e6fc5c2b`。已解压的旧镜像不会被新镜像替换。
-- **App（Kotlin）**：`runtime/SystemContainer.kt`（安装、启动、签名、存储、备份恢复、Docker 配置）、`SystemCheck`（检查页 25 项，其中 10 个必需内核选项）、`RootShell`、`QuitActivity`、`RuntimeController`（偏好、失败回退）、`DshProcess`、`GuestSetup`（给 agent 的环境说明）、`phone/PhoneBridge.kt`（在 `10.213.0.1` 上只对容器网段监听）。
-- **App（Dart）**：`lib/ui/engine/system_container_section.dart`（引擎页的系统容器区块）、诊断页的开关和检查表单；文案在 `lib/l10n/parts/system_container_{zh,en}.arb`；用户指南是 `docs/guide/{zh,en}/90-system-container.md`。
+- **App（Kotlin）**：`runtime/SystemContainer.kt`（安装、启动、签名、存储、备份恢复、Docker 配置）、`SystemCheck`（检查页 25 项，其中 10 个必需内核选项）、`RootShell`、`QuitActivity`、`GuestSetup`（给 agent 的环境说明）。
+  - **`runtime/SystemEngine.kt`**（C 类，历史 §20）：`SystemEngine` 是 `RuntimeController` 的系统容器部分（偏好、status 字段、开关、`beforeLaunch`、`launchFailed`、引擎页的 `action`、`quit`、`stopForReset`），控制器的私有状态经 `SystemEngine.Host` 借给它；控制器里只剩构造块和几处一行调用（`*systemEngine.status()`、worker 里的 `beforeLaunch` 和 `p.systemLaunch`、catch 和 `onExit` 里的 `launchFailed`、`reset` 里的 `stopForReset`）。同文件的 `SystemExec` 是 `DshProcess` 的部分（日志里显示的命令、取宿主 PID、经 stdin 停止）；`DshProcess.start()` 的参数表和上游相同，系统容器的选择由控制器在 `start()` 前写 `p.systemLaunch`。
+  - **`runtime/SystemPlugin.kt`**：MethodChannel `dsh/system`（`check`、`setEngine`、`setDockerTakeover`、`setLanAccess`、`action`、`quit`），在 `MainActivity` 里紧跟 `RuntimePlugin` 注册。status 仍走 `dsh/runtime`。
+  - **`phone/PhoneBridge.kt`** + `phone/ContainerGateway.kt`：TCP 回退另在 `10.213.0.1` 上监听，只接受容器网段（`openGateway()`，`start()`、`addTcp()` 各调一次）。
+  - **启动顺序**：worker 里 `beforeLaunch`（必要时解镜像、启动或重启容器）在 `PhoneControl.prepareLaunch` 之前，所以 bridge 起来时网关已经在了（`dshns start` 回 `ok` 之前就配好了 `dsh-br0`），不用再处理"容器在 bridge 之后重启"。代价是容器起来时 overlay 还没写：`opt/dsh-app` 不在运行时包里，所以 `prepare()` 启动容器前先 `mkdirs` 它（`dshns` 会跳过不存在的绑定，容器起来后绑定不会再补；历史 §21 的 R1）。`SHARED` 里以后再加 App 自己写的目录，也要照这样先建好。
+- **App（Dart）**：`lib/runtime/system_container_bridge.dart`（`SystemStatus`，作为 `RuntimeStatus.system`；`SystemContainerBridge` 和 `systemContainerBridgeProvider`；检查项、备份、存储的类型）、`lib/ui/engine/system_container_section.dart`（引擎页的系统容器区块）、诊断页的开关和检查表单；文案在 `lib/l10n/parts/system_container_{zh,en}.arb`；用户指南是 `docs/guide/{zh,en}/90-system-container.md`。
 - **容器签名**（不同就先停再起）= runtime 版本 + launcher 的 sha256（取自 `system.json`）+ 启动参数（不含启动器路径）+ 接管 Docker 时的整份 `daemon.json`。
 - **时区**（`SystemContainer.followTimezone`，`RuntimeController` 在写 Docker 配置之后、启动容器之前调）：把 rootfs 的 `etc/localtime` 换成指向 `../usr/share/zoneinfo/<手机时区>` 的软链接（临时名再 rename，和 `timedatectl` 一样的形式），镜像有 `etc/timezone` 就同步改写（0644；内容对但权限不对也重写）；没变就什么都不做、不写日志，变了记一行 "system container time zone: …"。镜像的 tzdata 里没有这个时区（或者名字不像时区）、`etc` 不是 rootfs 自己的目录时不动，记一行 "keeps its time zone"。容器里重建过的 `/etc/localtime`（`timedatectl`、tzdata 升级）标签没有 App 的分类，App 读不了也换不掉，碰到 `AccessDeniedException` 时经 root（`su -W --ksu-no-new-privs`）对这一个链接 `restorecon` 再试一次（历史 §18）。**不进签名**：rootfs 就是容器的 `/`，容器在跑时新起的进程和 systemd 服务立刻读到新值（实测），不用重启。引擎进程另外仍有 `TZ`。
 - **启动失败**：App 记下失败时的 runtime 版本，之后改用直接或兼容启动，直到用户重新打开「系统容器启动」开关。
@@ -190,7 +200,8 @@
 
 ### 其他
 
-- 「系统容器启动失败 → 自动回退」现在有三处入口（容器起不来、`dshns exec` 失败、token 超时且尾部有 `[dshns]` 行），真机上只触发过第一处（历史 §17）。
+- ~~`CrashClassifier.SYSTEM_FAILED` 把 `[dshns] [net] forwarding …` 也算作启动失败的证据~~：**已改，没提交**（第十三个会话，历史 §20 末尾）。以前系统容器模式下，引擎在就绪之前以非 0 退出、又没有认得出的致命错误行时，一律被判成"系统容器启动失败"。现在 `[net]` 行不算；单元测试过，2026-11-29 在真机上确认过（APK 11291841，历史 §21）。
+- 「系统容器启动失败 → 自动回退」有三处入口（容器起不来、`dshns exec` 失败、token 超时且尾部有 `[dshns]` 行），真机上触发过前两处（历史 §17、§20）。
 - **App 读不了、删不了、换不掉容器里建的软链接**（历史 §17）：`/etc/localtime` 已由 `followTimezone` 处理（§4「时区」）；`GuestFiles` 沿这种链接（rootfs 里 apt 建的有 262 个）打开文件仍会失败，用户定这次不管。
 - 上游自己的毛病，没动：token 超时（180 秒）后走 Direct 回退或"自动进安全模式重启"时 `restartNow` 会卡在 STOPPING（按一次停止能恢复）；系统容器的回退已绕开（历史 §17）。
 - 容器里执行 `reboot`：monitor 当作退出，**不会自动重启**。容器自己停掉时，引擎页的状态要等下一次状态事件才刷新。
@@ -206,10 +217,12 @@
 
 0. ~~合并上游~~：**已完成**（`e73000e3`，v1.0.15；历史 §15–§18）。下次再合上游时要注意的：
    - **第十二个会话做了减少冲突的整理**（历史 §19）：文案、Android 字符串、指南、测试、系统镜像构建都搬进了我们自己的文件，`rtbuild.py` 与上游一致，`build-runtime.sh` 只差 proot 的 4 行和 source 的 3 行。还留在上游文件里的接入点：`RuntimeController.kt`（启动 worker、启动的 catch、`onExit` 三处嵌着系统容器的启动和回退；上游重写启动生命周期时最容易冲突）、`DshProcess.kt`（`start()` 的参数顺序）、`PhoneBridge.kt`、`PhoneControl.kt`（3 处，上游最热的文件）、`GuestFiles.kt`、`CrashClassifier.kt`、`GuestSetup.kt`、`DshService.kt`、`RuntimePlugin.kt`、`runtime_bridge.dart`、`engine_screen.dart`、诊断页、`AndroidManifest`、`ProcessLaunchGuardTest` 白名单一行、`docs/guide/README.md` 两行。
+   - **第十三个会话的 C 类（未提交）之后**（历史 §20）：`PhoneControl.kt`、`RuntimePlugin.kt` 和上游相同；`RuntimeController.kt` 剩构造块（16 行）和 8 处一两行的调用，其中最可能冲突的仍是启动 worker（`beforeLaunch` 在 `PhoneStorage.syncShortcut` 之后、`prepareLaunch` 之前，`p.systemLaunch = system` 在 `p.start(` 前一行）；`DshProcess.kt` 剩 7 处（`start()` 开头选启动方式那几行、拼 `dshns exec` 命令的 5 行、两行日志、stop 线程第一行、日志泵一行）；`runtime_bridge.dart` 剩 4 行加 import；`MainActivity.kt` 多一行注册。合的时候冲突一般都是"两边都留"，把我们那一行放回原位即可。
    - **git 不报冲突、测试才暴露的**：`build-runtime.sh` 的 `PIN` 表由上游的 `runtime/lib/input_store.py` 校验，我们把 proot 钉在 `5.1.107.102`（上游 `.98` 已从 Termux 下架，上游靠不公开的输入仓取），表里三条和 `runtime/tests/test_input_store.py` 里的 PIN 名要跟着；LXC 镜像的校验和在 `runtime/container/build-system.sh` 的 `SYSTEM_PIN` 里。上游的 `runtime/tests` 会把 `build-runtime.sh` 里 `main "$@"` 之前的部分复制到临时目录当函数库用，所以 source 那一行要在文件不存在时跳过，`main "$@"` 也必须是最后一行。
    - 做法同这次：`git fetch origin` → `git merge --no-commit origin/main`（不 rebase）→ 先跑 `l10n_merge.py`、`guide_sync.py` 重新生成（生成物冲突时取的是我们这边）→ 本机全量（Kotlin、Dart 对照上游基线、`flutter analyze`、`l10n_merge --check`、`guide_sync --check`、`python3 -m unittest discover -s runtime/tests`）→ `build-runtime.sh arm64-v8a` → 打 APK → 先在 App 里备份再装 → 真机回归（系统容器、兼容启动、启动失败回退、退出含容器）。
    - 还没测：**容器开着时升级运行时**（要另一个运行时版本不同的 APK；这次装的时候容器是停着的）。
-0b. **下一步：继续减少和上游的冲突（C 类，用户 2026-11-13 定下个会话做）**。A（本机合并配置）、B（文案、字符串、指南、测试、镜像构建搬进自己的文件）已做完并提交（历史 §19）。C 类只能把冲突缩小、变好解，消不掉：这些接入点必须嵌在上游的流程里，上游改那段就照样冲突。还要手合的 22 个上游文件（`git diff --diff-filter=M --name-only e73000e3`，去掉 7 个生成物）：
+0a. **审查已做完、R1 已修并在真机上验过（历史 §21）**；没提交，改动在工作区。下一步：由用户决定提交、推送（提交时记得 4 个新文件也要加进去，只暂存明确路径）。`CrashClassifier` 那个老问题也在这批改动里（已改，真机确认过，见 §5「其他」第一条）。下面 0b 是做之前的计划，结果见历史 §20：`RuntimeController`、`DshProcess`、`PhoneControl`、`RuntimePlugin` + `runtime_bridge.dart` 四项都做了。
+0b. ~~继续减少和上游的冲突（C 类，用户 2026-11-13 定下个会话做）~~：**已做，没提交**（历史 §20）。A（本机合并配置）、B（文案、字符串、指南、测试、镜像构建搬进自己的文件）已做完并提交（历史 §19）。C 类只能把冲突缩小、变好解，消不掉：这些接入点必须嵌在上游的流程里，上游改那段就照样冲突。还要手合的 22 个上游文件（`git diff --diff-filter=M --name-only e73000e3`，去掉 7 个生成物）：
    - **值得做的（C）**：
      | 文件 | 现在 | 上游 11-02→11-12 改了几次 | 目标 |
      |---|---|---|---|

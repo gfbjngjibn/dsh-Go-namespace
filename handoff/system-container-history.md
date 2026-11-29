@@ -1218,3 +1218,82 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
   - 中途 Claude Code 自己崩了一次（bun 段错误），打 APK 的后台任务结果丢了，但 APK 已经打完；构建前按锁文件取的依赖、构建后 `pubspec.lock` 都核对过再还原。WSL 里 `ps` 之后一直卡住（多半是崩溃留下的进程让读 `/proc` 阻塞），没再用。
 - **结果**：相对上游改动的上游文件从 39 个降到 29 个，其中 7 个是生成物（交给本机合并规则），要手合的 22 个；上次冲突过的 `i18n_strings.xml`×2、`11-faq.md`×2、`GuestFilesTest`、`rtbuild.py` 都不在了。我们自己的文件 40 个。
 - 剩下的（§6 讨论里的 C 类，没做）：`RuntimeController`、`DshProcess` 的系统容器代码收进自己的类、只留一行调用；`PhoneControl` 那 3 处挪到 `PhoneBridge`；`RuntimePlugin` + `runtime_bridge.dart` 开自己的 channel。
+
+## 20. 减少和上游的冲突：C（2026-11-13，第十三个会话，**没提交**，等审）
+
+用户定：这一轮做完留文档、不提交，之后开新对话让 Fable 审。做法是把嵌在上游文件里的系统容器代码收进我们自己的文件，上游文件里只留构造和一行调用。改动都在工作区（未暂存），新文件 4 个（未跟踪）。
+
+### 改了什么
+
+| 上游文件 | 之前（相对 `e73000e3`，括号里是 `-U0` 的块数） | 现在 | 去哪了 |
+|---|---|---|---|
+| `runtime/RuntimeController.kt` | +226/−3（13） | +31/−2（9） | 新文件 `runtime/SystemEngine.kt` 的 `SystemEngine` |
+| `runtime/DshProcess.kt` | +64/−8（11） | +21/−4（7） | 同文件的 `SystemExec` |
+| `phone/PhoneControl.kt` | +7/−8（3） | **与上游相同** | 不需要了（见下面「启动顺序」） |
+| `phone/PhoneBridge.kt` | +63/−7（12） | +25/−1（6） | 新文件 `phone/ContainerGateway.kt` |
+| `runtime/RuntimePlugin.kt` | +41（1） | **与上游相同** | 新文件 `runtime/SystemPlugin.kt`（MethodChannel `dsh/system`） |
+| `lib/runtime/runtime_bridge.dart` | +139（6） | +8（5） | 新文件 `lib/runtime/system_container_bridge.dart` |
+| `MainActivity.kt` | 0 | +1（1） | 注册 `SystemPlugin`（紧跟 `RuntimePlugin` 那行） |
+
+要手合的上游文件 22 → 21 个（另有 7 个生成物），这些文件里的改动 +764/−58 → +318/−40。`direct_engine_settings.dart` 和它的测试只是跟着改了字段名、多了一两行（上游没改过这两个文件）。
+
+- **`SystemEngine`**（原来在 `RuntimeController` 里的）：偏好（`systemEngine`、`dockerTakeover`、`systemLanAccess`、`systemEngineFailedRuntime`，键名和存储位置都没变）、status 的 11 个字段、三个开关、`beforeLaunch`（原来 worker 里那段）、`launchFailed`（原 `systemLaunchFailed`）、`prepare`（原 `prepareSystemContainer`）、引擎页的 `action`（原 `systemContainer`）、`quit`、`stopForReset`、`engineInside`（原 `engineInSystemContainer`）。要控制器私有状态的地方经 `SystemEngine.Host`：控制器里一个匿名对象，提供 `installer`、`engine`（= `process`）、`resetting`、`phoneStorage`、`emitStatus`、`restartNext`、`flushLogs`；公开的（`manifest`、`phase`、`stop()`、`note()`）直接用。锁：原来 `@Synchronized` 的三个开关改成 `synchronized(controller)`，还是同一个监视器；`systemLock` 成了 `SystemEngine` 自己的 `lock`。
+- **控制器里留下的**：构造块（含 `Host`，16 行，在 `tidyingFiles` 后面）；`status()` 里一行 `*systemEngine.status()`（`mapOf` 的 vararg 展开，键还是平的，Dart 的解析不用改）；worker 里 `val system = systemEngine.beforeLaunch(...) ?: return@execute`、`p.systemLaunch = system`、`writeAgentsMd(…, p.system)`；启动 catch 里 4 行；`reset` 里一行；`onExit` 里 `classify(…, source.system)` 和 4 行。
+- **`SystemExec`**（原来在 `DshProcess` 里的）：日志里显示的命令（`shown`）、从输出里取宿主 PID（`line`）、停止（关 stdin，8 秒没退就经 su 杀它报的 PID；原来的 `ProcessBuilder` 换成 `RootShell.run`，加了 10 秒超时——`ProcessLaunchGuardTest` 不允许别的文件出现 `ProcessBuilder`）、`wanted`、`fallbackReason`。**`DshProcess.start()` 的参数表恢复成上游的**：系统容器的选择改由控制器在 `start()` 前写 `p.systemLaunch`（上次合并最麻烦的就是两边都往这个参数表里加参数）。拼 `dshns exec` 命令的那 5 行还在 `DshProcess` 里（要动 `ProcessBuilder` 的命令和环境，挪不出去）。
+- **Dart**：`RuntimeStatus` 只多一个字段 `system: SystemStatus`（构造、字段、`launchDiagnostics`、`fromMap` 各一行，外加 import）；`SystemStatus`、`SystemStorage`、`SystemBackup`、`SystemCheckItem` 和 `SystemContainerBridge`（`check`、`setEngine`、`setDockerTakeover`、`setLanAccess`、`action`、`quit`）在新文件里，provider 是 `systemContainerBridgeProvider`。界面里的 `status.systemImage` 之类改成 `status.system.image`；`direct_engine_settings_test.dart` 的假 bridge 拆成两个（`_SystemBridge` 把调用记回 `_Bridge`，测试正文没动）。原生方法名跟着改了：`checkSystemContainer` → `check`、`setSystemEngine` → `setEngine`、`systemContainer` → `action`（在新通道上，不会和上游重名）。
+
+### 启动顺序变了（这一轮唯一的行为改动）
+
+容器启动（`beforeLaunch`）从「发布 `process` 之前」挪到了 worker 更前面：`PhoneStorage.syncShortcut` 之后、`PhoneControl.prepareLaunch`（起 phone bridge）之前。仍然在发布之前，所以「容器启动期间 `process` 是 null，期间的停止由 stop 自己排的任务收尾」不变。
+
+为什么要挪：bridge 的 TCP 回退要绑容器网关 `10.213.0.1`。以前 bridge 先起、容器后起（或者因为签名变化被重启），网关那个 socket 会随旧的 `dsh-br0` 一起失效（§10 第 5 条的 "Socket closed"），所以加过 `forgetBridge`，以及 `PhoneControl.checkReached` 里"已经有 TCP 端口也再调一次 `addTcp()` 重绑"。`dshns start` 是先建好 `dsh-br0` 和地址（`spawn()` 里的 `net_setup`）再回 `ok` 的，所以容器先起来以后，bridge 一启动就能绑上网关，这两样都用不着了：
+- `PhoneControl.kt` 还原成上游。第一次用系统容器时（`K_TCP_FALLBACK` 还是 false），上游的 `checkReached` 走 `tcpPort == null` 那条，`addTcp()` 里照样会绑网关。
+- `PhoneBridge` 去掉了 `forgetBridge` 和 `addTcp()` 里"已有端口时补绑网关"那段；绑网关、起 accept 线程、记日志收成一个 `openGateway()`，`start()` 和 `addTcp()` 各调一次；上游的两行日志原样保留，网关另记一行 "phone bridge: also on 10.213.0.1:<端口> for the system container"。`BRIDGE_HOST`、`fromContainer`、`bindBridge` 挪到 `ContainerGateway`（`PhoneBridgeContainerTest` 跟着改）。
+- 还会不会出现"bridge 跑着、容器被重启"：引擎在容器里时，容器一重启引擎就没了，下次启动会重新起 bridge；引擎用 proot/直接启动时用不到网关（网关 socket 死了只会记一行 accept failed）。
+- 容器起不来时**不再调 `PhoneControl.onEngineStopped()`**：这次启动的 bridge 还没起；上一次的在上一次退出时已经停了（`onExit` 和 catch 里都调过），`prepareLaunch` 开头也会先 `stopBridge()`。
+
+### 顺手删掉的
+
+- `RuntimeController.init` 里清 `namespaceEngine`、`namespaceEngineFailedRuntime` 两个旧偏好的那行（命名空间启动删掉以后加的）：唯一的设备早就清过了，现在已经找不到会走到它的情况。
+- `DshProcess` 类注释里我们加的半句，恢复成上游的。
+
+### 验证
+
+- 本机：Kotlin 全量 2290 个、0 失败（跑了两次，第二次在 `SystemPlugin` 加进来、`RuntimePlugin` 还原之后）；`flutter analyze` 没有问题；Dart `test/settings/direct_engine_settings_test.dart test/engine test/runtime test/diagnostics` 465 个全过（沙箱外跑，字体目录同 §2）；`l10n_merge --check`、`guide_sync --check` 过。
+- APK 11130133（1.0.15，sha256 `c8f0eafe…2fdd`）：运行时（`…2caa7df10841`）和 launcher（`d37e6799…`）都没变，装上后没升级、没重启容器。无障碍服务装完仍是绑定的。
+- 真机（2026-11-13 凌晨，平板）：
+  1. **系统容器启动**：日志顺序是 `phone bridge listening … and 127.0.0.1:P` → `phone bridge: also on 10.213.0.1:P` → `launch method: system`；relay 依次试 unix（ECONNREFUSED，跨 netns）、容器自己的 127.0.0.1（ECONNREFUSED），然后从 `10.213.0.2` 连上 `10.213.0.1:P`（`/proc/net/tcp6` 里 ESTABLISHED）。
+  2. **签名变化导致容器重启**（关、开「接管 Docker 配置」各重启一次引擎）：两次都是 `system container runs with an older runtime or other binds; restarting it` → `stopped` → `running` → **然后**才起 bridge、绑网关，relay 连上；这次开机以来没有 "Socket closed"（日志里那几行是 11-10 崩溃重启之前留下的）。`daemon.json` 先删后写回。
+  3. **回退入口一（容器起不来）**：引擎页「停止容器」（走新通道 `action`）→ 把 rootfs 的 `usr/lib/systemd/systemd` 改名 → 启动引擎 → `system container launch failed (system container did not start: [dshns] no systemd in …)` → `system container fallback: …` → `launch method: proot`，引擎起来。失败那次没有起 bridge（新顺序），回退后的 proot 启动才起，而且只绑了 127.0.0.1（容器没在跑）。
+  4. **回退入口二（`dshns exec` 失败，第一次在真机上触发）**：改回 systemd，把容器的 `usr/bin/env` 改名，诊断页「系统容器启动」→ 检查页全部满足 →「开启」（新通道 `check`、`setEngine`）→ 启动引擎 → 容器开机 → `[dshns] exec /usr/bin/env: No such file or directory` → `DSH exited with code 127` → `system container launch failed (…)` → `launch method: proot`。原因那一栏记错了，见下一节。
+  5. 改回 `env`，重新打开开关 → `launch method: system`。
+  6. **「退出 DSH Go（含容器）」**：引擎页（新通道 `quit` → 原生确认框）和常驻通知各一次，都是引擎退出码 0 → `system container stopped` → App 进程约 2 秒后没了、`init.pid` 删掉；重新打开 App 后容器重新开机、引擎回到系统容器、relay 连上。
+  7. 「局域网访问容器」开、关各一次（新通道 `setLanAccess`），日志各一行。
+  8. 收尾：容器里 `systemctl is-system-running` 是 `running`，没有失败的单元，时区 CST，`/usr/bin/env`、`systemd` 都已还原。平板现在是 APK 11130133、引擎在系统容器里，「接管 Docker 配置」开、「局域网访问容器」关，和装之前一样。
+- **没测的**：入口三（token 超时且尾部有 `[dshns]` 行，要等 180 秒，也不好造）；第一次用系统容器、`K_TCP_FALLBACK` 还是 false 时的 `addTcp()` 路径（平板上早就是 true，这段代码这次也没改）；`grow`、`backup`、`restore`、`delete` 四个容器操作（只是改了调用入口）；工作区索引救援开关（`killStrays()` 关卡，相关代码没动）；agent 端到端（relay 连上且没有 "did not connect" 日志，说明已认证）。
+
+### 回归中发现的老问题（用户说改，已改）
+
+`CrashClassifier.SYSTEM_FAILED`（`^\[dshns] (?!exec pid=|join ).+`）把 `--forward` 每次都会打印的 `[dshns] [net] forwarding 127.0.0.1:<端口> into the container` 也当成启动失败的证据。所以：
+- 入口二记下的原因是这行 forwarding，而不是后面真正的 `[dshns] exec /usr/bin/env: …`（`classify` 取第一个匹配的行）。
+- 更要紧的是：系统容器模式下，引擎在就绪之前以非 0 退出、又没有能认出来的致命错误行时，**一律**会被判成"系统容器启动失败"、改用下一种启动方式，而不是走上游的失败卡片、计次和安全模式那一套。`exec --forward` 是 §5e 加的，这个正则比它早，一直没跟着改。
+- **改法**（用户看了说"把那个改了吧，反正到时候审出来也要改的"）：负向前瞻里加上 `[net] `，正则现在是 `^\[dshns] (?!exec pid=|join |\[net] ).+`。`dshns exec` 打的 `[net]` 行只有两种：每次都打的 `forwarding`，和中继在某个连接上进不了容器 netns 的 `[net] relay: enter the container netns: …`（只影响那一个连接，引擎不会因此退出）；中继真正起不来的那几行（`relay: cannot listen …` 等）是不带 `[net]` 的 `die()`，仍然算。`SystemModeTest.theRelaysForwardingNoteIsNotALaunchFailure` 用的是真机入口二那次的原始尾部：只有 forwarding 和 PID 行、退出码 1 时不算启动失败；后面有 `[dshns] exec /usr/bin/env: …` 时算，而且摘要是这一行（旧正则下这两条都不成立）。Kotlin 全量 2291 个、0 失败。
+- **没上真机**：平板上的 APK 11130133 不含这处修改；这条路径的真机行为（入口二）上面已经测过，改的只是哪一行算证据，单元测试用的就是那次的原始输出。下次打 APK 时会带上。
+
+## 21. 审查（Fable）和 R1 的修复（2026-11-29，第十三个会话续，**没提交**）
+
+用户开新对话让 Fable 审了 §20 的改动（含 `CrashClassifier` 那处），结论是"有条件合并"：C 类重构本身等价，但「容器先于 phone bridge 启动」带进一个回归（R1），要修；另外要求下次打 APK 时在真机上确认 `CrashClassifier` 的修改。审查逐项核对过、认为等价的：`SystemEngine` 的偏好键、锁、`launchFailed` 的三处调用都在监视器内、`quit`/`action`/`stopForReset`；`DshProcess.start()` 的启动方式选择和回退原因；`SystemExec.stop`（只多了 10 秒超时）；`SystemPlugin` 和 Dart 的方法名、参数、错误码、status 的 11 个键；去掉 `forgetBridge` 和补绑；不再调 `onEngineStopped()`；`[net]` 的排除。
+
+### R1：reset 之后容器里没有 `/opt/dsh-app`
+
+- **机制**（我逐条核对过，都对）：`SystemContainer.SHARED` 里有 `opt/dsh-app`，但运行时包里共享的 9 个路径中只有它一个条目都没有（`etc/dsh-app`、`var/lib/dsh-app` 都在包里）；它是 search/auth/speech/phone 四个 overlay 写文件时 `mkdirs` 出来的。§20 把 `beforeLaunch` 挪到这些写入之前，于是全新的 rootfs（reset 后重装、或运行时还没装就先打开开关）第一次启动时，`dshns` 的 `bind_into()` 找不到宿主路径，只记一行 `skip bind … (missing)` 就继续；`DshProcess` 只看宿主侧文件，照样加 `--patch /opt/dsh-app/…`。之后签名不变，容器不重启，绑定一直缺着。**这是我在 §20 的疏漏**：只核对了"容器起来时网关已经在"，没核对"容器要绑的宿主目录都已经在"。
+- **改法**（`SystemEngine.prepare()`，在拼 `startArgs` 之前）：`File(host.installer.rootfs, "opt/dsh-app").mkdirs()`，加了三行注释。权限跟 overlay 自己建的一样（App 的 umask，0700；容器 root 就是 App uid）。顺带补上了引擎页「启动容器」在 reset 后的同一个缺口（那条路径本来就不写 overlay，改动前就有这个问题）。只补这一个目录，不给所有共享路径兜底：其余的都在运行时包里，说不出别的触发条件。
+- **修之前在真机上复现**（APK 11130133，不用 reset）：App 退出、容器停着时，把 `files/runtime/rootfs/opt/dsh-app` 改名，打开 App → `monitor.log` 第 210 行 `[dshns] skip bind …/opt/dsh-app (missing)` → 引擎 `Error: dsh: failed to read overlay /opt/dsh-app/speech.patch.yml: ENOENT` → 退出码 1 → `classified as startupFailed; consecutive failures: 1`，引擎页是上游的「DSH 启动失败 · 引擎报告了致命错误」；点「重试」又一样（容器没重启）→ 计次 2 → **自动进了安全模式**（`launch method: proot (safe recovery)`）。和审查说的完全一致，没走系统容器回退。
+- **修之后在真机上验证**（APK 11291841，sha256 `fab1184d…4b73`，运行时和 launcher 没变）：停引擎、停容器、删掉宿主侧的 `opt/dsh-app`，装新 APK；打开 App 时自动启动走的是安全模式（不碰容器、不写 overlay），之后 `opt/dsh-app` 仍然不存在；点「恢复正常模式」（会弹确认框，再点一次「恢复正常模式」）→ 容器开机，`monitor.log` 里**没有** `skip bind`，宿主侧的 `opt/dsh-app` 是这时建出来的 → `launch method: system`、引擎监听、relay 连上网关。
+- **`CrashClassifier` 的真机确认**（审查的第 2 条，同一个 APK）：把容器的 `/usr/bin/env` 改名后启动 → `system container launch failed ([dshns] exec /usr/bin/env: No such file or directory)`，原因现在是这一行（11130133 上记的是 forwarding 那行）→ 回退到 proot。改回 `env`、诊断页重新打开「系统容器启动」（检查全部满足）→ 回到系统容器。
+- 收尾：复现时改名留下的 `opt/dsh-app.dshtest` 和新写出来的那份 7 个文件逐个 `cmp` 都相同，已删。平板现在是 APK 11291841，引擎在系统容器里（不在安全模式），「接管 Docker 配置」开、「局域网访问容器」关。
+
+### 本机验证
+
+- Kotlin 全量 2291 个、0 失败（`./gradlew --offline :app:testArm64DebugUnitTest`，原因见下）。改动只有一行代码（外加三行注释），没有能在桌面上测的单元测试（要 root 起容器），靠上面的真机复现和验证。
+- **打 APK 碰到的环境问题**（和代码无关）：`~/dev/gradle-home/gradle.properties` 让 Gradle 走 `127.0.0.1:7897` 的代理，这次它连不上（直连阿里云镜像正常，用户说现在在家里的局域网，直连就行）；`bcpkix` 依赖的 `bcutil-jdk15to18:[1.81,1.82)` 是动态版本，本地元数据过期后要联网，于是 Kotlin 测试和打包都报 "Could not resolve … Repository maven2 is disabled due to earlier error"。处理：测试加 `--offline`；打包时在 `~/dev/gradle-home/init.d/` 临时放一个清掉代理系统属性的初始化脚本、在沙箱外跑 `tooling/build-apk.sh -f arm64`，打完连脚本带目录删掉，`gradle.properties` 没动。见主文档 §2。

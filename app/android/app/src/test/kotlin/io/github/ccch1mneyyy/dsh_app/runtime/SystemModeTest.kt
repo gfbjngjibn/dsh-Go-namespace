@@ -25,6 +25,18 @@ class SystemModeTest {
         assertNotEquals(FailureKind.LAUNCH_FAILED, note.kind)
     }
 
+    @Test fun theRelaysForwardingNoteIsNotALaunchFailure() {
+        // dshns exec --forward prints it on every launch, before the guest runs.
+        val forwarding = "[dshns] [net] forwarding 127.0.0.1:3080 into the container"
+        val quiet = CrashClassifier.classify(1, null, 1L, 1L, listOf(forwarding, "[dshns] exec pid=42"), false, systemEngine = true)
+        assertNotEquals(FailureKind.LAUNCH_FAILED, quiet.kind)
+        // The launcher's real failure line after it is the evidence, and the summary names it.
+        val failed = CrashClassifier.classify(127, null, 1L, 1L,
+            listOf(forwarding, "[dshns] exec pid=42", "[dshns] exec /usr/bin/env: No such file or directory"), false, systemEngine = true)
+        assertEquals(FailureKind.LAUNCH_FAILED, failed.kind)
+        assertTrue(failed.summary!!.contains("exec /usr/bin/env"))
+    }
+
     @Test fun theSystemContainerKeepsTheSandboxAndWarnsAgainstShuttingItDown() {
         val root = temporary.newFolder()
         val file = File(root, "root/.dsh/AGENTS.md")
