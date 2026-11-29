@@ -120,8 +120,11 @@ object SystemContainer {
         null
     }
 
-    /** Where the container lives: files/system, and the launcher among the native libraries. */
-    class Layout(filesDir: File, nativeLibraryDir: File) {
+    /**
+     * Where the container lives: files/system, and the launcher among the native libraries.
+     * [level] is this app's SELinux level ([appLevel]), which dshns gives the programs it runs.
+     */
+    class Layout(filesDir: File, nativeLibraryDir: File, val level: String) {
         val dir = File(filesDir, "system")
         val rootfs = File(dir, "rootfs")
         val staging = File(dir, "rootfs.partial")
@@ -133,7 +136,16 @@ object SystemContainer {
         val launcher = File(nativeLibraryDir, "libdshns.so")
     }
 
-    fun layout(context: Context) = Layout(context.filesDir, File(context.applicationInfo.nativeLibraryDir))
+    fun layout(context: Context) = Layout(context.filesDir, File(context.applicationInfo.nativeLibraryDir), appLevel())
+
+    /**
+     * This app's SELinux level (`s0:c…`, from its own context). What the container's programs
+     * create in the app's data then carries the app's categories: Android lets an app read,
+     * replace or delete a symlink only at its own exact level, and a root-made one at plain s0
+     * was out of its reach (the container's /etc/localtime, PRoot's l2s and tawcroot tidying).
+     */
+    fun appLevel(context: String = File("/proc/self/attr/current").readText()): String =
+        context.trim('\u0000', '\n', ' ').split(':', limit = 4).getOrNull(3) ?: error("no SELinux level in \"$context\"")
 
     /** Version of the unpacked image, or null when none is. */
     fun installedVersion(context: Context): String? = try {
@@ -224,7 +236,7 @@ object SystemContainer {
     /** What `dshns start` and `dshns run` share: the rootfs, its users and the storage ([storageSize]: if it is created). */
     private fun containerArgs(layout: Layout, command: String, uid: Int, gid: Int, groups: List<Int>, storageSize: Long = STORAGE_SIZE): List<String> {
         val args = ArrayList(dshns(layout, command, "--rootfs", layout.rootfs.path, "--uid", "$uid", "--gid", "$gid", "--range", RANGE,
-            "--storage", layout.storage.path, "--storage-size", "$storageSize"))
+            "--storage", layout.storage.path, "--storage-size", "$storageSize", "--level", layout.level))
         if (groups.isNotEmpty()) args += listOf("--groups", groups.joinToString(","))
         return args
     }
@@ -243,7 +255,7 @@ object SystemContainer {
     fun execCommand(layout: Layout, prootArgv: List<String>, forwardPort: Int? = null): List<String> {
         val guest = guest(prootArgv)
         val forward = if (forwardPort != null) listOf("--forward", "$forwardPort") else emptyList()
-        return su(dshns(layout, "exec", "--cwd", guest.cwd) + forward + listOf("--") + guest.argv)
+        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + forward + listOf("--") + guest.argv)
     }
 
     /**

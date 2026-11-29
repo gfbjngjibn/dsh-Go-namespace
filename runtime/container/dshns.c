@@ -2,8 +2,8 @@
 // (`su -W --ksu-no-new-privs -c ...`), statically linked against bionic.
 //
 //   dshns start  --name N --state DIR --rootfs DIR --uid U --gid G [--groups G1,G2...] --range BASE:COUNT
-//                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--net]
-//   dshns exec   --name N --state DIR [--cwd DIR] [--forward PORT] -- ARGV...
+//                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--net] [--level LEVEL]
+//   dshns exec   --name N --state DIR [--cwd DIR] [--forward PORT] [--level LEVEL] -- ARGV...
 //   dshns stop   --name N --state DIR [--timeout SECONDS]
 //   dshns status --name N --state DIR
 //   dshns run    (start's options) -- ARGV
@@ -110,6 +110,7 @@ static struct {
   int nbinds, timeout;
   int net;             // create a network namespace and wire the host side
   int forward;         // `exec`: host loopback port to forward into the netns
+  const char *level;   // the app's SELinux level, for the programs the container runs
   char **argv;
 } opt = {.cwd = "/", .timeout = 60};
 
@@ -707,6 +708,30 @@ static void child_fail(int booted, const char *what) {
 
 static void child_network(void);
 
+// The app's SELinux level (--level): the programs the container runs take it
+// on at execve, so what they create in the app's data (the shared /root, the
+// container's rootfs) carries the app's categories. Android lets an app touch
+// a symlink only at its own exact level, and files made at our plain s0 were
+// beyond its reach. Only the level changes; the domain stays ours.
+static int exec_at_level(void) {
+  if (!opt.level)
+    return 0;
+  char cur[256], ctx[512];
+  if (read_line("/proc/self/attr/current", cur, sizeof(cur)) < 0)
+    return -1;
+  // user:role:type:level; the level itself holds colons.
+  char *p = cur;
+  for (int i = 0; i < 3; i++) {
+    if (!(p = strchr(p, ':'))) {
+      errno = EINVAL;
+      return -1;
+    }
+    p++;
+  }
+  snprintf(ctx, sizeof(ctx), "%.*s%s", (int)(p - cur), cur, opt.level);
+  return write_file("/proc/self/attr/exec", ctx);
+}
+
 // PID 1 of the new namespaces. Waits for the monitor to write the uid maps and
 // move it into its cgroup, builds the root, then execs systemd.
 static int container_main(void *arg) {
@@ -767,6 +792,8 @@ static int container_main(void *arg) {
     child_abort(p->booted, home);
   if (opt.net)
     child_network();
+  if (exec_at_level() < 0)
+    child_fail(p->booted, "selinux level");
 
   char *env[] = {"container=dsh-go", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                  "TERM=linux", "HOME=/root", "LANG=C.UTF-8", NULL};
@@ -2036,6 +2063,10 @@ static int cmd_exec(void) {
     }
     char *env[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color",
                    NULL};
+    if (exec_at_level() < 0) {
+      say("selinux level %s: %s", opt.level, strerror(errno));
+      _exit(127);
+    }
     execve(opt.argv[0], opt.argv, env);
     say("exec %s: %s", opt.argv[0], strerror(errno));
     _exit(127);
@@ -2244,6 +2275,8 @@ int main(int argc, char **argv) {
       opt.rootfs = v;
     else if (!strcmp(a, "--cwd"))
       opt.cwd = v;
+    else if (!strcmp(a, "--level"))
+      opt.level = v;
     else if (!strcmp(a, "--uid"))
       opt.uid = number(v, "uid");
     else if (!strcmp(a, "--gid"))

@@ -1346,3 +1346,35 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - **proot rootfs 里有 2 个 App 碰不了的符号链接**：`usr/lib/aarch64-linux-gnu/libcurl.so.4` 等，标签是不带分类的 `app_data_file:s0`（root/ksu 域建的；日期是 10-13 的包时间戳，多半是很早以前"命名空间启动"时以 root 在 proot rootfs 里装过 libcurl）。App 对符号链接要求级别完全相等，所以 tawcroot/Direct 前的 l2s 整理每次都在这里失败、退回兼容启动（功能不受影响，只是 tawcroot 在这台平板上用不了）。整个 proot rootfs 里不带分类的条目：`usr` 24（其中符号链接 2）、`etc` 1、`var` 92、`opt` 105、`root` 16604（容器写的，没有符号链接）。修法：root 对那 2 个链接 `restorecon`（同 §17/§18 对 `/etc/localtime` 的做法）。要不要修由用户定。
 - 系统容器刚失败过、改用 tawcroot 启动成功时，回退原因是 `systemFailed`，上游 tawcroot 开关的提示只看"开着、有回退原因"，会显示"这次用了兼容启动"，不准。只在这个状态下出现。
 - 英文 App 下系统容器模式用中文提示词（见上）。
+
+## 23. 容器的程序以 App 的 SELinux 级别运行（2026-11-29，第十三个会话续，用户说"提交并推送吧"，已提交推送）
+
+起因：§22 发现 tawcroot 在平板上跑不起来；查下去和 §17/§18 的 `/etc/localtime`、`GuestFiles` 沿容器建的链接失败是同一个问题：以 root（ksu 域）在 App 数据里新建的文件，标签是不带分类的 `app_data_file:s0`。App 读写这种普通文件没问题，但 Android 的策略要求 App 动符号链接时级别必须**和 App 完全相等**，所以这些链接 App 读不了、换不掉、删不了。`libcurl.so.4` 那两个是 11-02 21:56 命名空间启动实验时以 root `apt install curl` 留下的（ctime 为证；10-13 是 deb 里的时间戳）。用户问"一般要怎么修"，给了三种办法（事后 `restorecon`；从源头让容器的程序带上 App 的分类；不让 root 写共享目录），用户选了第二种。
+
+### 实验（平板，改代码之前）
+
+- App 的上下文是 `u:r:untrusted_app_27:s0:c90,c257,c512,c768`，root shell 是 `u:r:ksu:s0`。
+- root 用 `runcon u:r:ksu:s0:c90,c257,c512,c768` 执行：建出的文件、目录、**符号链接**都是 `app_data_file:s0:c90,c257,c512,c768`，和 App 自己建的一样；不带级别建的是 `s0`。
+- 在跑着的容器里（`dshns exec`）：容器的 Ubuntu 里 `runcon` 用不了（看不到 selinuxfs），直接写 `/proc/self/attr/exec` 再 `exec` 就行，新进程是 `ksu:s0:c90,…`，在共享 `/root` 里建的东西都带 App 的分类。`/proc/self/status` 的 `NoNewPrivs` 是 0：KernelSU 的 `--ksu-no-new-privs` 是它自己的机制，不设 Linux 的 NNP，所以 SELinux 对 NNP 的限制不涉及；而且只改级别、域不变。
+- 没法直接模拟 App 去读链接：KernelSU 不让 root 把 shell 切进 `untrusted_app_27`（`runcon: exec /system/bin/sh: Permission denied`）。改用 App 自己在 App 域里操作链接的功能来验证（下面的时区和 tawcroot）。
+- **`restorecon -R` 对 App 数据靠不住**：递归时跳过了 `s0` 的文件和链接，对单个文件 `restorecon` 才改过来。两棵树里本来只有 `app_data_file` 一种类型（带 / 不带 App 分类），所以存量改用 `chcon -R -h u:object_r:app_data_file:s0:c90,c257,c512,c768`，结果和 App 自己建的完全一样。
+
+### 改了什么（都在我们自己的文件里）
+
+- `dshns.c`：新参数 `--level LEVEL`（`start`、`run`、`exec`）。`exec_at_level()` 读 `/proc/self/attr/current`，保留前三段（user:role:type），换上这个级别写进 `/proc/self/attr/exec`；在容器 1 号进程执行 systemd（以及 `run` 的脚本）之前、`exec` 的子进程执行 guest 命令之前各调一次。设不上就明确失败：`start`/`run` 是 `selinux level: …`（经 booted 管道报给调用方），`exec` 是 `[dshns] selinux level …: …` 加退出码 127（`SYSTEM_FAILED` 会认出来，回退到下一种方式）。monitor、中继这些宿主侧进程不变（它们不往 App 数据里写需要 App 去碰的链接）。
+- `SystemContainer.kt`：`Layout` 多了 `level`；`layout(context)` 用 `appLevel()`（App 读自己的 `/proc/self/attr/current`，取第四段起）；`containerArgs`（start、run）和 `execCommand` 都带 `--level`。`DshProcess` 拼 exec 命令时传的就是 `layout(context)`，所以上游文件一行没改。
+- `SystemContainerTest`：`Layout` 构造带上级别；exec、start 的完整参数里有 `--level`；新测试 `theContainersProgramsRunAtTheAppsSelinuxLevel`（`appLevel` 的解析，start/run/exec 都带）。
+- 测试脚本 `runtime/container/tests/cx.sh`：从跑着的 App 读出级别，`dshns exec` 带 `--level`；塞进容器的 `/tmp/x.sh` 改在后面那段整体以 root 执行的 heredoc 里 `chown`、`chcon`（原来写在 `su -c 'cat … && chown …'` 里，`chown` 其实一直没以 root 执行过）。
+- 时区那段"拒绝了就经 root `restorecon` 再试"（§18）没删：现在正常情况下走不到，只在有人以 root 手工动了容器的 `/etc/localtime` 时才用得上。
+
+### 验证
+
+- 本机：`dshns.c` 用 NDK 28 编 arm64（`-static -O2 -Wall -Wextra -Werror`）和 x86_64 语法检查都过；Kotlin 全量 2526 个、0 失败（`--offline`）；`runtime/build-runtime.sh --system-only arm64-v8a` 重编，launcher `60efabd2…`（之前 `d37e6799…`），运行时版本不变（`…5e373c61f146`），镜像版本不变。
+- APK **11292002**（1.4.1，`--no-companion`），sha256 `e0cf2450…fb71`。装上后打开 App 引擎**没有自动启动**：「打开 App 时自动启动」变成了关（18:48 的截图里还是开的，19:4x 重新打开 App 也自动启动了，之后我没碰过它）；用户确认是被一个 Type-C 插头碰到屏幕误关的，后来查看时它已经是开着的。
+- 真机：
+  1. 启动：签名变了（launcher + `--level`），容器重启一次，`launch method: system`。容器 1 号进程、journald、cron、dbus、logind、containerd、rsyslogd、dockerd，以及 guest 引擎（Node `MainThread`）和它的子进程都是 `u:r:ksu:s0:c90,c257,c512,c768`；宿主侧的 `su` 外壳和 `dshns exec` 本身仍是 `ksu:s0`（预期）。
+  2. 存量：`chcon -R -h` 两棵树各 1 秒；之后 proot rootfs 59474、容器 rootfs 76794 个条目全是 App 的标签，`s0` 为 0（之前分别 16833、48761 个 `s0`）。
+  3. **时区（新建链接的验证）**：容器里 `timedatectl set-timezone Europe/Berlin`，由容器里的 `systemd-timedated` 新建的 `/etc/localtime` 是 App 的标签；重启引擎，App 直接把它换回 `../usr/share/zoneinfo/Asia/Shanghai`（日志 `system container time zone: Asia/Shanghai`），logcat 和 dmesg 里没有任何 `untrusted_app` 的拒绝，没走补救路径。
+  4. **tawcroot（存量的验证）**：诊断页临时关掉「系统容器启动」→ 启动 → `direct: moved 1 PRoot links to real files in 193 ms` → `launch method: tawcroot`，引擎 1.6 秒起来（兼容启动约 6 秒）。打开开关（检查全部满足）→ 回到 `system`。
+  5. 收尾：两棵树再数一遍，只有 `cx.sh` 以 root 塞进去的 `/tmp/x.sh` 是 `s0`，修了 `cx.sh` 后它也是 App 的标签；容器里 systemd `running`、0 个失败单元，Docker 29.1.3 跑通 `alpine`，时区 CST；relay 连着网关。
+- 没测：`dshns run`（备份、恢复）带 `--level` 后的实际运行（代码和 `start` 走同一处）；`GuestFiles` 预览容器里经链接的文件（同一条规则，没单独测）。

@@ -16,7 +16,8 @@
 - **C 类（第十三个会话，2026-11-13 凌晨做完，2026-11-29 审完、修完后提交 `8672d01b`、`65607669` 并推送到 fork）**。`RuntimeController`、`DshProcess`、`PhoneBridge`、`RuntimePlugin`、`runtime_bridge.dart` 里的系统容器代码收进了 4 个新文件（`runtime/SystemEngine.kt`、`runtime/SystemPlugin.kt`、`phone/ContainerGateway.kt`、`lib/runtime/system_container_bridge.dart`），`PhoneControl.kt`、`RuntimePlugin.kt` 回到和上游完全相同；唯一的行为改动是**容器在 phone bridge 之前启动**（§4）。要手合的上游文件 22 → 21 个，其中的改动 +764/−58 → +318/−40。本机测试、APK 11130133 真机回归都过了（两处启动失败回退都在真机上触发过）；回归中发现一个老问题（`CrashClassifier.SYSTEM_FAILED` 把每次都打印的 `[dshns] [net] forwarding` 行也算成启动失败），用户说改，已改、单元测试过，2026-11-29 也在真机上确认了（历史 §21）。详情见历史 §20。
 - **Fable 审过了（2026-11-29，历史 §21）**：结论是有条件合并。审出一个回归 R1：容器先于 overlay 启动后，全新的 rootfs（reset 后重装，或运行时还没装就先打开开关）里还没有 `opt/dsh-app`，`dshns` 跳过这个绑定，引擎读不到 `--patch` 文件、反复失败，最后进安全模式。**已修**：`SystemEngine.prepare()` 在启动容器前先建好这个目录，一行。修之前在真机上复现过、修之后验证过（APK 11291841），`CrashClassifier` 的修改也在真机上确认了（审查的两条条件都满足）。用户随后让提交并推送：`8672d01b`（重构 + `opt/dsh-app` 修复）、`65607669`（`CrashClassifier` + 交接文档），连同之前没推的 `8f4c2075` 一起推到了 fork。
 - **又合了一批上游（2026-11-29，第十三个会话续，历史 §22）：已提交并推送到 fork**（合并提交是 `Merge upstream origin/main (85fb94a17, v1.4.1+) into system-container`）。`origin/main` = `85fb94a17`（v1.4.1 之后，4167 个提交）。上游改写过历史（只删了提交信息里的 `Co-Authored-By`，树都没变），所以先 `git merge -s ours 3829be913`（已提交 `a67517836`，不改任何文件，记下改写后的 `3829be913` = 我们合过的 `e73000e3`），再 `git merge --no-commit origin/main`：13 个文件 29 处冲突，都已解决并暂存。上游新加的 **tawcroot**（默认开）排在系统容器后面：系统容器开着时它和 Direct 都不参与，系统容器失败后由它接手。本机：Kotlin 2525 个、Dart 629 个、Python 137 个全过，`flutter analyze` 干净。真机 APK **11291920（1.4.1，`--no-companion`）**：先备份（`dsh-system-20261129-192624.tar.gz`，2578 MB）再装，运行时升级 13 秒，系统容器、relay、回退入口二、通知里的退出都过了。要手合的上游文件 21 → 19 个。遗留见 §5「其他」前三条。
-- 平板当前（2026-11-29 晚）：**APK 11291920（1.4.1 + 这次合并，运行时 `r15-dsh0.2.2-rc.1…5e373c61f146`）**，引擎在系统容器里，「接管 Docker 配置」开、「局域网访问容器」关。之前是 APK 11291841（`65607669` 的代码，运行时 `…2caa7df10841`）、APK 11130133、11130005，引擎在系统容器里跑，用原工作区索引（第十二个会话切过一次救援索引又切回，救援索引留在磁盘上）；装之前用 App 做了备份 `dsh-system-20261112-174714.tar.gz`（813 MB）。以下是装之前的记录：APK 11102027；容器是备份 Y 恢复的（`/home` 在存储上），装着 docker.io 和 podman（各有一个 alpine）；引擎在容器里（3080），手机操控 relay 连着，无障碍服务绑定着；Docker 接管开。`Download/DSH-Go/backups` 里有 11-07 14:46 的一份和 11-10 的两份（X 15:14 旧格式、Y 15:26 新格式），都含对话和 API 配置，要不要删由用户决定。
+- **容器的程序以 App 的 SELinux 级别运行（2026-11-29 晚，历史 §23）：做完、验完，已提交并推送到 fork**。`dshns --level` + `SystemContainer.Layout.level`：容器里的进程是 `ksu:s0:c90,c257,c512,c768`，建出的文件和链接 App 都能碰；两棵 rootfs 的存量已在平板上用 `chcon` 补完。时区跟随、tawcroot（现在能跑了）都在真机上验过。
+- 平板当前（2026-11-29 晚）：**APK 11292002（1.4.1 + 上面的合并 + SELinux 级别改动，运行时 `r15-dsh0.2.2-rc.1…5e373c61f146`，launcher `60efabd2…`）**，引擎在系统容器里，「接管 Docker 配置」开、「局域网访问容器」关。之前是 APK 11291841（`65607669` 的代码，运行时 `…2caa7df10841`）、APK 11130133、11130005，引擎在系统容器里跑，用原工作区索引（第十二个会话切过一次救援索引又切回，救援索引留在磁盘上）；装之前用 App 做了备份 `dsh-system-20261112-174714.tar.gz`（813 MB）。以下是装之前的记录：APK 11102027；容器是备份 Y 恢复的（`/home` 在存储上），装着 docker.io 和 podman（各有一个 alpine）；引擎在容器里（3080），手机操控 relay 连着，无障碍服务绑定着；Docker 接管开。`Download/DSH-Go/backups` 里有 11-07 14:46 的一份和 11-10 的两份（X 15:14 旧格式、Y 15:26 新格式），都含对话和 API 配置，要不要删由用户决定。
 
 ## 1. 用户已经拍板的决定
 
@@ -55,12 +56,13 @@
   S=/data/user/0/io.github.ccch1mneyyy.dsh_app/files/system
   L=$(ls /data/app/*/io.github.ccch1mneyyy.dsh_app*/lib/arm64/libdshns.so | head -1)
   F=/data/local/tmp/cx.fifo; rm -f $F; mkfifo $F; sleep 600 > $F & H=$!
-  su 10346 -c "su -W --ksu-no-new-privs -c '$L exec --name dsh --state $S/state -- /bin/bash /tmp/x.sh'" < $F
+  V=$(cut -d: -f4- /proc/$(pidof io.github.ccch1mneyyy.dsh_app)/attr/current | tr -d '\0')   # App 的 SELinux 级别
+  su 10346 -c "su -W --ksu-no-new-privs -c '$L exec --name dsh --state $S/state --level $V -- /bin/bash /tmp/x.sh'" < $F
   kill $H; rm -f $F
   ```
   不要用 `</dev/null`（命令会立刻被结束，退出码 143），也不要在 `su -c` 里套多层引号。
 - **不要在设备上对 App 的数据目录跑递归 `grep -r`（或任何会整段读文件的命令）**：`files/system/storage.img` 是 32 GB 的稀疏文件，几乎全是零、没有换行，toybox 的 `grep` 按行读、会把整个文件当成一行读进内存（实测 200 MB 稀疏文件峰值 RSS 约 390 MB）；而 `adb shell`（含 `su`）起的进程都继承 adbd 的 `oom_score_adj -1000`，OOM 杀不掉它。第九个会话这样跑了一次：内核把别的进程（连 system_server、容器）杀光后 "Kernel panic - not syncing: System is deadlocked on memory"，平板重启。找文件用 `find -name`，搜内容先限定目录（比如 `files/runtime/logs`）或用 `grep --exclude=storage.img`。崩溃记录在 `/data/persist_log/backup/SYSTEM_LAST_KMSG.txt`（上一次开机的 kmsg），`getprop persist.sys.oplus.abnormalreboot_type` 是 `dump` 表示内核崩溃。
-  `runtime/container/tests/cx.sh` 是这段的封装。
+  `runtime/container/tests/cx.sh` 是这段的封装。**要带 `--level`**（App 自己的调用都带），否则在容器里建的东西是 `s0`，App 碰不了其中的符号链接（§3、历史 §23）；脚本文件本身也要 `chcon` 成 App 的标签。
 - Git：这是用户自用的分叉，推到用户自己的 fork（公开）：远端 `fork` = https://github.com/gfbjngjibn/dsh-Go-namespace ，分支 `system-container`；`origin` 是上游，**绝不推送**。本仓库的 git 配置（只在本仓库）：`user.name gfbjngjibn`，`user.email 74477599+gfbjngjibn@users.noreply.github.com`（**不要用用户的真实邮箱**），`credential.helper` 是 Windows 的 Git Credential Manager。推送要在 Bash 沙箱外执行。只在用户要求时提交、推送；只暂存明确路径。已推送的提交见 §0。
   - 第一次推送时带了用户的真实邮箱（提交 `30425e7`），已改成 noreply 并 force-push，但 GitHub 仍能按 SHA 查到这个旧提交。**用户决定不处理（2026-11-03："那个邮箱的事情不用管了"），不要再提起，也不要建议联系 GitHub Support 或删 fork**；新提交照样只用 noreply 邮箱。
 - 界面自动化：`uiautomator dump` 能拿到 Flutter 的语义节点（文字和坐标），比截图可靠。脚本在 `runtime/container/tests/`（`ui.py`、`sw.py`、`stop-engine.sh`、`restart-engine.sh`）。**按钮一律按整段文字精确匹配（`ui.py tapx`）或按开关的 checkable 节点去点**：子串匹配会命中整个区块、点在区块中心（第七个会话就这样误关过「接管 Docker 配置」）。
@@ -124,6 +126,8 @@
 - **runc 在用户命名空间里，`--device` 只支持同名映射**，和 `CGROUP_DEVICE` 无关。（历史 §7）
 - **`pm install -r` 之后 ColorOS 可能不重新绑定无障碍服务**：重装 APK 后测手机操控前先看 `dumpsys accessibility`。（历史 §7）
 - **toybox `mount -o loop` 路径超过 64 字节会失败并留下没有 autoclear 的 loop**。（历史 §10）
+- **新建文件的 SELinux 级别来自建它的进程**：ksu 域的进程默认是 `s0`，建出的文件没有 App 的分类；App 能读写这种普通文件，但碰不了这种符号链接（要求级别完全相等）。写 `/proc/self/attr/exec`（或 `runcon u:r:ksu:<App 的级别>`）后执行的程序就带上 App 的分类。KernelSU 的 `--ksu-no-new-privs` 不设 Linux 的 NNP，不妨碍这样做。KernelSU 不让 root 把 shell 切进 `untrusted_app_27`。（历史 §23）
+- **App 数据下 `restorecon -R` 会跳过东西**，单个文件的 `restorecon` 才可靠；批量补标签用 `chcon -R -h u:object_r:app_data_file:<App 的级别>`。（历史 §23）
 
 ## 4. 现在的实现（概览）
 
@@ -135,6 +139,7 @@
   - monitor：读控制台到 `console.log`；每 2 秒对账网络规则、看 4 个哨兵（App 数据被删就 `cgroup.kill`）；init 退出后先拿锁再回收，清网络、cgroup、pids，卸载，退出时放锁。
   - `run`：同样的命名空间和存储，但前台跑一条命令代替 systemd（备份、恢复），没有网络。
   - `exec --forward PORT`：在宿主 netns 起 TCP 中继（127.0.0.1:PORT → 容器的 127.0.0.1:PORT）。
+- **SELinux 级别**（历史 §23）：App 把自己的级别（`/proc/self/attr/current` 的第四段起，`SystemContainer.appLevel()`）放进 `Layout.level`，start、run、exec 都带 `--level`；dshns 在执行容器的 1 号进程和 `exec` 的 guest 命令前写 `/proc/self/attr/exec`，容器里的程序就是 `ksu:<App 的级别>`，建的东西 App 都能读、换、删。设不上就启动失败、回退。
 - **uid 映射**：容器 root = 宿主上的 App uid（10346）；容器里的其他用户 = 宿主 `2100000000` 起的一段（容器 uid N → `2100000000 + N - 1`，ubuntu 是 `2100000999`），不属于任何 App。
 - **网络**：宿主网桥 `dsh-br0` `10.213.0.1/16`、`fd10:213::1/64`；容器 `10.213.0.2`、`fd10:213::2`；MASQUERADE、FORWARD、TCPMSS，`ip rule` 6060/6070 跟 App 的路由表；v4、v6 各做一遍。
 - **`/home` 的四种状态**（`home_on_storage()`；`HOME_MOVED` 是 rootfs 里的 `/var/lib/dsh-go/home-on-storage`）：
@@ -204,12 +209,12 @@
 
 ### 其他
 
-- **tawcroot 在这台平板上用不了**（2026-11-29 合并后发现，历史 §22）：proot rootfs 里 `usr/lib/aarch64-linux-gnu/libcurl.so.4` 等 2 个符号链接是 root 建的（不带分类的 `app_data_file:s0`，多半是很早以前命名空间启动时留下的），App 碰不了，tawcroot/Direct 前的 l2s 整理每次在这里失败、退回兼容启动。功能不受影响。修法：root 对这 2 个链接 `restorecon`。要不要修由用户定。
+- ~~**tawcroot 在这台平板上用不了**~~：**已解决**（历史 §23，标签补完后 tawcroot 能跑了）。原文：proot rootfs 里 `usr/lib/aarch64-linux-gnu/libcurl.so.4` 等 2 个符号链接是 root 建的（不带分类的 `app_data_file:s0`，多半是很早以前命名空间启动时留下的），App 碰不了，tawcroot/Direct 前的 l2s 整理每次在这里失败、退回兼容启动。功能不受影响。修法：root 对这 2 个链接 `restorecon`。要不要修由用户定。
 - 系统容器刚失败、改用 tawcroot 启动成功时，tawcroot 开关的提示会说"这次用了兼容启动"（上游只看有没有回退原因），不准。
 - App 切成英文时，系统容器模式下 agent 拿到的仍是中文提示词（我们的替换只有中文版）；环境说明是对的。
 - ~~`CrashClassifier.SYSTEM_FAILED` 把 `[dshns] [net] forwarding …` 也算作启动失败的证据~~：**已改**（第十三个会话，历史 §20 末尾，提交 `65607669`）。以前系统容器模式下，引擎在就绪之前以非 0 退出、又没有认得出的致命错误行时，一律被判成"系统容器启动失败"。现在 `[net]` 行不算；单元测试过，2026-11-29 在真机上确认过（APK 11291841，历史 §21）。
 - 「系统容器启动失败 → 自动回退」有三处入口（容器起不来、`dshns exec` 失败、token 超时且尾部有 `[dshns]` 行），真机上触发过前两处（历史 §17、§20）。
-- **App 读不了、删不了、换不掉容器里建的软链接**（历史 §17）：`/etc/localtime` 已由 `followTimezone` 处理（§4「时区」）；`GuestFiles` 沿这种链接（rootfs 里 apt 建的有 262 个）打开文件仍会失败，用户定这次不管。
+- ~~**App 读不了、删不了、换不掉容器里建的软链接**~~：**已解决**（历史 §23：容器的程序以 App 的级别运行，存量已补）。原文：`/etc/localtime` 已由 `followTimezone` 处理（§4「时区」）；`GuestFiles` 沿这种链接（rootfs 里 apt 建的有 262 个）打开文件仍会失败，用户定这次不管。
 - 上游自己的毛病，没动：token 超时（180 秒）后走 Direct 回退或"自动进安全模式重启"时 `restartNow` 会卡在 STOPPING（按一次停止能恢复）；系统容器的回退已绕开（历史 §17）。
 - 容器里执行 `reboot`：monitor 当作退出，**不会自动重启**。容器自己停掉时，引擎页的状态要等下一次状态事件才刷新。
 - 存储授权变化、runtime 升级、dshns 变化时，下次启动引擎会自动重启容器，日志里有一行说明。

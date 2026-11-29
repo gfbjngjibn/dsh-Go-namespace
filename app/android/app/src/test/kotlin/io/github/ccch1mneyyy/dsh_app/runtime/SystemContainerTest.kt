@@ -6,7 +6,11 @@ import org.junit.Assume.assumeFalse
 import org.junit.Test
 
 class SystemContainerTest {
-    private val layout = SystemContainer.Layout(File("/data/user/0/app/files"), File("/data/app/x/lib/arm64"))
+    private companion object {
+        const val LEVEL = "s0:c90,c257,c512,c768"
+    }
+
+    private val layout = SystemContainer.Layout(File("/data/user/0/app/files"), File("/data/app/x/lib/arm64"), LEVEL)
     private val prootRootfs = File("/data/user/0/app/files/runtime/rootfs")
     private val guest = listOf("/usr/bin/env", "-i", "HOME=/root", "DEEPSEEK_API_KEY=sk-x y", "/bin/sh", "-c",
         "echo \$\$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web --host 127.0.0.1 --port 3080 --no-open")
@@ -35,10 +39,10 @@ class SystemContainerTest {
             10346, 10346, listOf(3003, 9997))
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "start", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
             "--rootfs", "/data/user/0/app/files/system/rootfs", "--uid", "10346", "--gid", "10346", "--range", "2100000000:1048575",
-            "--storage", "/data/user/0/app/files/system/storage.img", "--storage-size", "${32L shl 30}",
-            "--groups", "3003,9997"), args.take(20))
+            "--storage", "/data/user/0/app/files/system/storage.img", "--storage-size", "${32L shl 30}", "--level", LEVEL,
+            "--groups", "3003,9997"), args.take(22))
         assertEquals("--net", args.last())
-        val binds = args.drop(20).dropLast(1).chunked(2).onEach { assertEquals("--bind", it[0]) }.map { it[1] }
+        val binds = args.drop(22).dropLast(1).chunked(2).onEach { assertEquals("--bind", it[0]) }.map { it[1] }
         val r = prootRootfs.path
         assertEquals(listOf("$r/root:/root", "$r/opt/dsh:/opt/dsh", "$r/opt/node:/opt/node", "$r/opt/python:/opt/python",
             "$r/opt/dsh-go:/opt/dsh-go", "$r/opt/dsh-app:/opt/dsh-app", "$r/usr/local:/usr/local", "$r/etc/dsh-app:/etc/dsh-app",
@@ -170,7 +174,7 @@ class SystemContainerTest {
         val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
         val command = SystemContainer.execCommand(layout, proot, 3080)
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--forward", "3080", "--") + guest, shellWords(command[4]))
+            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--") + guest, shellWords(command[4]))
     }
 
     @Test fun startWithoutGroupsOrStorageLeavesThemOut() {
@@ -186,18 +190,28 @@ class SystemContainerTest {
         assertEquals(listOf("/system/bin/su", "-W", "--ksu-no-new-privs", "-c"), command.take(4))
         assertEquals(5, command.size)
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--") + guest, shellWords(command[4]))
+            "--cwd", "/root/workspace", "--level", LEVEL, "--") + guest, shellWords(command[4]))
     }
 
     @Test fun anAppUpdateKeepsTheContainerButNewBindsRuntimeOrLauncherRestartIt() {
         fun args(lib: String, storage: List<String> = emptyList()) =
-            SystemContainer.startArgs(SystemContainer.Layout(File("/data/user/0/app/files"), File(lib)), prootRootfs, storage, 10346, 10346, emptyList())
+            SystemContainer.startArgs(SystemContainer.Layout(File("/data/user/0/app/files"), File(lib), LEVEL), prootRootfs, storage, 10346, 10346, emptyList())
         val before = SystemContainer.signature("r15", args("/data/app/~~a/lib/arm64"), launcher = "aa")
         assertEquals(before, SystemContainer.signature("r15", args("/data/app/~~b/lib/arm64"), launcher = "aa"))
         assertNotEquals(before, SystemContainer.signature("r16", args("/data/app/~~a/lib/arm64"), launcher = "aa"))
         assertNotEquals(before, SystemContainer.signature("r15", args("/data/app/~~a/lib/arm64", listOf("/storage")), launcher = "aa"))
         // A new dshns sets the container up differently (its /dev, /home).
         assertNotEquals(before, SystemContainer.signature("r15", args("/data/app/~~a/lib/arm64"), launcher = "bb"))
+    }
+
+    @Test fun theContainersProgramsRunAtTheAppsSelinuxLevel() {
+        assertEquals("s0:c90,c257,c512,c768", SystemContainer.appLevel("u:r:untrusted_app_27:s0:c90,c257,c512,c768\u0000"))
+        assertEquals("s0", SystemContainer.appLevel("u:r:untrusted_app:s0\n"))
+        assertThrows(IllegalStateException::class.java) { SystemContainer.appLevel("unconfined") }
+        fun level(args: List<String>) = args.getOrNull(args.indexOf("--level") + 1)
+        assertEquals(LEVEL, level(SystemContainer.startArgs(layout, prootRootfs, emptyList(), 10346, 10346, emptyList())))
+        assertEquals(LEVEL, level(SystemContainer.runArgs(layout, prootRootfs, 10346, 10346, emptyList(), "true")))
+        assertEquals(LEVEL, level(shellWords(SystemContainer.execCommand(layout, listOf("--cwd=/root", "/usr/bin/env", "true"))[4])))
     }
 
     @Test fun backupAndRestoreRunWithTheStorageAndOnlyTheUsersHome() {
