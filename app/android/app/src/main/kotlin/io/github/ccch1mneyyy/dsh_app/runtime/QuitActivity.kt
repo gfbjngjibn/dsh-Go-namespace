@@ -39,7 +39,7 @@ class QuitActivity : Activity() {
             .setCancelable(false)
             .show()
         val app = applicationContext
-        RuntimeController.get(app).quit { down ->
+        RuntimeController.get(app).systemEngine.quit { down ->
             if (!down) Toast.makeText(app, AppStrings.get(app, R.string.quit_container_failed), Toast.LENGTH_LONG).show()
             (app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).appTasks.forEach { runCatching { it.finishAndRemoveTask() } }
             // Long enough for the toast to be read.

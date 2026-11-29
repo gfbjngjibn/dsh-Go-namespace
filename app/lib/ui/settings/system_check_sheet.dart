@@ -2,8 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
-import '../../runtime/runtime_bridge.dart';
-import '../../runtime/runtime_state.dart';
+import '../../runtime/system_container_bridge.dart';
 import '../common/app_sheet.dart';
 import '../theme/app_icons.dart';
 import '../theme/semantic_colors.dart';
@@ -31,8 +30,7 @@ class _SystemCheckSheetState extends ConsumerState<SystemCheckSheet> {
   @override
   void initState() {
     super.initState();
-    final bridge = ref.read(runtimeBridgeProvider);
-    bridge.checkSystemContainer().then(
+    ref.read(systemContainerBridgeProvider).check().then(
       (items) {
         if (mounted) setState(() => _items = items);
       },

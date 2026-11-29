@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
+import '../../runtime/system_container_bridge.dart';
 import '../common/brief_notice.dart';
 import 'system_check_sheet.dart';
 import 'settings_widgets.dart';
@@ -45,7 +46,7 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
         : status.inSafeMode
         ? l10n.phoneDirectSafeHint
         : l10n.phoneDirectHint;
-    final systemHint = status.systemEngineFailed && !status.systemEngineEnabled
+    final systemHint = status.system.engineFailed && !status.system.engineEnabled
         ? l10n.phoneSystemFailedHint
         : !stopped
         ? l10n.phoneDirectStopFirst
@@ -71,11 +72,11 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
           onChanged: enabled ? _change : null,
         ),
         // Only in builds that carry a system image (arm64).
-        if (status.systemImage != null) ...[
+        if (status.system.image != null) ...[
           SettingsSwitchTile(
             title: l10n.phoneSystemEngine,
             subtitle: systemHint,
-            value: status.systemEngineEnabled,
+            value: status.system.engineEnabled,
             onChanged: runtime.loaded && stopped && !_saving ? _changeSystem : null,
           ),
           SettingsTile(
@@ -94,7 +95,7 @@ class _DirectEngineSettingsState extends ConsumerState<DirectEngineSettings> {
   Future<void> _changeSystem(bool value) async {
     if (value && !await showSystemCheckSheet(context, enabling: true)) return;
     if (!mounted) return;
-    await _save(() => ref.read(runtimeBridgeProvider).setSystemEngine(value));
+    await _save(() => ref.read(systemContainerBridgeProvider).setEngine(value));
   }
 
   Future<void> _save(Future<void> Function() change) async {

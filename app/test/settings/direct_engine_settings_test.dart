@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dsh_app/l10n/l10n.dart';
 import 'package:dsh_app/runtime/runtime_bridge.dart';
 import 'package:dsh_app/runtime/runtime_state.dart';
+import 'package:dsh_app/runtime/system_container_bridge.dart';
 import 'package:dsh_app/ui/settings/direct_engine_settings.dart';
 import 'package:dsh_app/ui/settings/settings_widgets.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
@@ -34,12 +35,17 @@ class _Bridge extends RuntimeBridge {
   }
 
   final systemChanges = <bool>[];
-  @override
-  Future<void> setSystemEngine(bool enabled) async => systemChanges.add(enabled);
-
   List<SystemCheckItem> systemCheck = const [SystemCheckItem(key: 'root', ok: true)];
+  late final system = _SystemBridge(this);
+}
+
+class _SystemBridge extends SystemContainerBridge {
+  _SystemBridge(this.owner);
+  final _Bridge owner;
   @override
-  Future<List<SystemCheckItem>> checkSystemContainer() async => systemCheck;
+  Future<void> setEngine(bool enabled) async => owner.systemChanges.add(enabled);
+  @override
+  Future<List<SystemCheckItem>> check() async => owner.systemCheck;
 }
 
 void main() {
@@ -57,7 +63,7 @@ void main() {
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [localRuntimeProvider.overrideWith(() => runtime), runtimeBridgeProvider.overrideWithValue(bridge)],
+        overrides: [localRuntimeProvider.overrideWith(() => runtime), runtimeBridgeProvider.overrideWithValue(bridge), systemContainerBridgeProvider.overrideWithValue(bridge.system)],
         child: MaterialApp(
           theme: withTestFonts(buildLightTheme()),
           locale: locale,
@@ -300,7 +306,7 @@ void main() {
             safeState: SafeModeState.on,
             directEngineAvailable: true,
             directEngineEnabled: true,
-            systemImage: 's1-ubuntu-noble-20261018_1335-abc',
+            system: SystemStatus(image: 's1-ubuntu-noble-20261018_1335-abc'),
           ),
         ),
         _Bridge(),
@@ -318,11 +324,11 @@ void main() {
 
   testWidgets('system container switch only changes while stopped and explains a failed launch', (tester) async {
     final l10n = lookupL10n(AppLocale.zhCN);
-    final runtime = _Runtime(const RuntimeStatus(phase: RuntimePhase.running, systemImage: image));
+    final runtime = _Runtime(const RuntimeStatus(phase: RuntimePhase.running, system: SystemStatus(image: image)));
     final bridge = _Bridge();
     await show(tester, runtime, bridge);
     expect(systemTile(tester).onChanged, isNull);
-    runtime.update(const RuntimeStatus(phase: RuntimePhase.installed, systemImage: image, systemEngineFailed: true));
+    runtime.update(const RuntimeStatus(phase: RuntimePhase.installed, system: SystemStatus(image: image, engineFailed: true)));
     await tester.pumpAndSettle();
     expect(systemTile(tester).subtitle, l10n.phoneSystemFailedHint);
     expect(bridge.changes, isEmpty);
@@ -336,7 +342,7 @@ void main() {
         SystemCheckItem(key: 'noNewPrivs', ok: false, detail: 'unsupported'),
         SystemCheckItem(key: 'trial', ok: false, detail: 'skipped'),
       ];
-    await show(tester, _Runtime(const RuntimeStatus(phase: RuntimePhase.installed, systemImage: image)), bridge);
+    await show(tester, _Runtime(const RuntimeStatus(phase: RuntimePhase.installed, system: SystemStatus(image: image))), bridge);
     await tester.tap(find.byType(Switch).last);
     await tester.pumpAndSettle();
     expect(find.text(l10n.phoneSystemCheckNoNewPrivsMissing), findsOneWidget);
@@ -370,7 +376,7 @@ void main() {
     await show(tester, runtime, bridge);
     expect(find.text(l10n.phoneSystemEngine), findsNothing);
 
-    runtime.update(const RuntimeStatus(phase: RuntimePhase.installed, systemImage: image));
+    runtime.update(const RuntimeStatus(phase: RuntimePhase.installed, system: SystemStatus(image: image)));
     await tester.pumpAndSettle();
     expect(find.text(l10n.phoneSystemEngine), findsOneWidget);
     await tester.tap(find.byType(Switch).last);

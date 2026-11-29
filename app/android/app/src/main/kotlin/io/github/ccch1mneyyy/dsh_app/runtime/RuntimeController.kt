@@ -15,7 +15,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillRoute
 import java.io.File
-import kotlin.concurrent.thread
 import java.util.concurrent.Executors
 
 /**
@@ -58,12 +57,22 @@ class RuntimeController private constructor(private val app: Context) : DshProce
     @Volatile private var lastLaunch: LaunchDiagnostics? = null
     /** The start in progress is turning PRoot's fake hard links into real files (see [L2sMigration]). */
     @Volatile private var tidyingFiles = false
-    /** The system image this APK carries (null: none for this ABI). */
-    private val systemImage: SystemContainer.Image? by lazy { SystemContainer.bundled(app) }
-    /** A system container install, start, stop or delete is under way. */
-    @Volatile private var systemBusy = false
-    /** One container start, stop or delete at a time (engine launches and 引擎页's controls). */
-    private val systemLock = Any()
+    /** Our fork's system container launch method ([SystemEngine]), lent this controller's state. */
+    internal val systemEngine = SystemEngine(app, this, prefs, object : SystemEngine.Host {
+        override val installer get() = this@RuntimeController.installer
+        override val engine get() = process
+        override val resetting get() = this@RuntimeController.resetting
+        override val phoneStorage get() = pendingPhoneStorage
+        override fun emitStatus() = this@RuntimeController.emitStatus()
+        override fun flushLogs() { runtimeLogs.flush() }
+        override fun restartNext() {
+            // failStart's own report (onStartupFailure) may have shown STOPPING already, and
+            // startProcess does nothing in that phase. The caller holds the monitor and has
+            // released the process, so that report can no longer land after this.
+            if (phase != Phase.STARTING) setPhase(Phase.STARTING)
+            restartNow("with the next launch method")
+        }
+    })
 
     @Volatile var phase: Phase = Phase.NOT_INSTALLED
         private set
@@ -119,8 +128,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
     val safeRun: Boolean get() = runSafe
 
     init {
-        // The namespace launch (proot rootfs under ns-launch.sh) is gone; forget its switch.
-        prefs.edit().remove("namespaceEngine").remove("namespaceEngineFailedRuntime").apply()
         phase = try {
             if (installer.isCurrent()) Phase.INSTALLED else Phase.NOT_INSTALLED
         } catch (e: Exception) {
@@ -158,17 +165,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         "directEngineAvailable" to directEngineAvailable(),
         "directEngineActive" to (process?.executionMode == "direct"),
         "directEngineFallbackReason" to lastLaunch?.fallbackReason,
-        "systemEngineEnabled" to systemEngine().requested,
-        "systemEngineFailed" to systemEngine().failed,
-        "systemEngineActive" to (process?.executionMode == "system"),
-        "systemImage" to systemImage?.version,
-        "systemImageInstalled" to SystemContainer.installedVersion(app),
-        "systemContainerRunning" to SystemContainer.running(app),
-        "dockerTakeover" to dockerTakeover(),
-        "lanAccess" to lanAccess(),
-        "systemContainerBusy" to systemBusy,
-        "systemStorage" to SystemContainer.storageUse(app)?.let { (ceiling, used) -> mapOf("ceiling" to ceiling, "used" to used) },
-        "systemBackups" to systemBackups(),
+        *systemEngine.status(),
         "currentExecutionMode" to process?.executionMode,
         "launchSelectedMode" to lastLaunch?.selectedMode,
         "launchSpawned" to (lastLaunch?.spawned == true),
@@ -195,173 +192,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         check(!enabled || directEngineAvailable()) { "this bundled runtime does not support direct launch" }
         prefs.edit().putBoolean(K_DIRECT_ENGINE, enabled).remove(K_DIRECT_FAILED).apply()
         emitStatus()
-    }
-
-    private fun systemEngine() = SystemContainer.Preference(
-        saved = prefs.getBoolean(K_SYSTEM_ENGINE, false),
-        failedRuntime = prefs.getString(K_SYSTEM_FAILED, null),
-        runtime = runCatching { manifest.runtimeVersion }.getOrNull(),
-    )
-
-    /**
-     * Whether the app owns the container's Docker configuration (daemon.json). Read before
-     * every container start; flipping it changes the start signature, so the next engine start
-     * restarts the container and Docker picks the new configuration up. On by default: without
-     * it Docker cannot use its default bridge in the container.
-     */
-    private fun dockerTakeover(): Boolean = prefs.getBoolean(K_DOCKER_TAKEOVER, true)
-
-    /** No engine-stop requirement: the value applies on the next container start. */
-    @Synchronized fun setDockerTakeover(enabled: Boolean) {
-        check(!resetting) { "the app is being reset" }
-        prefs.edit().putBoolean(K_DOCKER_TAKEOVER, enabled).apply()
-        emitStatus()
-    }
-
-    /** 「局域网访问容器」, off by default: routed traffic may only answer the container. */
-    private fun lanAccess(): Boolean = prefs.getBoolean(K_LAN_ACCESS, false)
-
-    /** Applies at once to a running container (dshns re-checks its flag every two seconds). */
-    @Synchronized fun setLanAccess(enabled: Boolean) {
-        check(!resetting) { "the app is being reset" }
-        prefs.edit().putBoolean(K_LAN_ACCESS, enabled).apply()
-        SystemContainer.setLanAccess(app, enabled)
-        log("[dsh-app] LAN access to the system container ${if (enabled) "on" else "off"}", "system")
-        emitStatus()
-    }
-
-    /** The engine in the system container, off by default; like Direct, an explicit choice forgets an earlier failure. */
-    @Synchronized fun setSystemEngine(enabled: Boolean) {
-        check(process == null && phase !in setOf(Phase.STARTING, Phase.RUNNING, Phase.STOPPING, Phase.INSTALLING) && !resetting) { "stop the engine before changing its launch method" }
-        check(!enabled || systemImage != null) { "this build carries no system container" }
-        prefs.edit().putBoolean(K_SYSTEM_ENGINE, enabled).remove(K_SYSTEM_FAILED).apply()
-        emitStatus()
-    }
-
-    /** The system container launch failed with this runtime: the next method from now on, until the user turns it on again. */
-    private fun systemLaunchFailed(why: String) {
-        prefs.edit().putString(K_SYSTEM_FAILED, manifest.runtimeVersion).apply()
-        log("[dsh-app] system container launch failed ($why); starting again with the next launch method", "system")
-        // failStart's own report (onStartupFailure) may have shown STOPPING already, and
-        // startProcess does nothing in that phase. The caller holds the monitor and has
-        // released the process, so that report can no longer land after this.
-        if (phase != Phase.STARTING) setPhase(Phase.STARTING)
-        restartNow("with the next launch method")
-    }
-
-    /**
-     * Unpacks the system image on first use and starts the container, or restarts it onto
-     * this runtime's binds. Blocking: the worker, or a container action's thread.
-     */
-    private fun prepareSystemContainer(storage: List<String>) {
-        val image = systemImage ?: error("this build carries no system container")
-        systemBusy = true
-        emitStatus()
-        try {
-            if (SystemContainer.installedVersion(app) == null) {
-                log("[dsh-app] unpacking system container image ${image.version}", "system")
-                var shown = -1L
-                SystemContainer.install(app, image, { done, total ->
-                    val tenth = if (total > 0) done * 10 / total else -1
-                    if (tenth != shown) {
-                        shown = tenth
-                        log("[dsh-app] system container image: ${tenth * 10}%", "system")
-                    }
-                }) { log(it, "system") }
-            }
-            val takeover = dockerTakeover()
-            if (takeover) SystemContainer.takeoverDocker(app) { log(it, "system") }
-            else SystemContainer.releaseDocker(app) { log(it, "system") }
-            SystemContainer.followTimezone(app) { log(it, "system") }
-            // The flag lives in the state dir, which deleting the container removes: the pref is the truth.
-            SystemContainer.setLanAccess(app, lanAccess())
-            val args = SystemContainer.startArgs(SystemContainer.layout(app), installer.rootfs, storage, android.os.Process.myUid(), android.system.Os.getgid(),
-                SystemContainer.supplementaryGroups())
-            SystemContainer.start(app, args, manifest.runtimeVersion, image.launcher, takeover) { log(it, "system") }
-        } finally {
-            systemBusy = false
-            emitStatus()
-        }
-    }
-
-    /** Whether the running engine's guest is the system container (GuestFiles maps its paths there). */
-    fun engineInSystemContainer(): Boolean = process?.system == true
-
-    /** Backups on the phone's storage, when the app may read it; newest first. */
-    private fun systemBackups(): List<Map<String, Any>>? =
-        if (systemImage == null || !PhoneStorage.isGranted(app)) null
-        else runCatching { SystemContainer.backups().map { mapOf("name" to it.name, "bytes" to it.bytes, "modified" to it.modified) } }.getOrNull()
-
-    /**
-     * 引擎页's system container controls: "start", "stop", "delete", "grow" (the storage's
-     * ceiling), "backup" or "restore" ([name]: a backup). All but start and grow wait for an
-     * engine that runs in it to be stopped first; backup stops the container, restore replaces
-     * it. [onDone] runs on the main thread.
-     */
-    fun systemContainer(action: String, name: String? = null, onDone: (Throwable?) -> Unit) {
-        thread(name = "dsh-system", isDaemon = true) {
-            val result = runCatching {
-                synchronized(systemLock) {
-                    if (action == "start") {
-                        check(installer.isCurrent()) { "runtime not installed" }
-                        val storage = pendingPhoneStorage && PhoneStorage.isGranted(app)
-                        prepareSystemContainer(if (storage) PhoneStorage.binds() else emptyList())
-                        return@synchronized
-                    }
-                    check(action == "grow" || process?.system != true) { "stop the engine first: it runs in the system container" }
-                    systemBusy = true
-                    emitStatus()
-                    try {
-                        val log: (String) -> Unit = { log(it, "system") }
-                        val uid = android.os.Process.myUid()
-                        val gid = android.system.Os.getgid()
-                        when (action) {
-                            "stop" -> check(SystemContainer.stop(app, log)) { "system container did not stop" }
-                            "delete" -> SystemContainer.remove(app, log)
-                            "grow" -> SystemContainer.grow(app, log)
-                            "backup" -> {
-                                check(PhoneStorage.isGranted(app)) { "backups need 「访问手机文件」" }
-                                if (SystemContainer.running(app)) check(SystemContainer.stop(app, log)) { "system container did not stop" }
-                                SystemContainer.backup(app, installer.rootfs, uid, gid, SystemContainer.supplementaryGroups(), log)
-                            }
-                            "restore" -> {
-                                check(PhoneStorage.isGranted(app)) { "backups need 「访问手机文件」" }
-                                check(installer.isCurrent()) { "runtime not installed" }
-                                val image = systemImage ?: error("this build carries no system container")
-                                SystemContainer.restore(app, image, name ?: error("no backup named"), installer.rootfs, uid, gid,
-                                    SystemContainer.supplementaryGroups(), log)
-                            }
-                            else -> error("unknown system container action $action")
-                        }
-                    } finally {
-                        systemBusy = false
-                        emitStatus()
-                    }
-                }
-            }.exceptionOrNull()
-            result?.let { log("[dsh-app] system container $action failed: ${it.message}", "system") }
-            main.post { onDone(result) }
-        }
-    }
-
-    /**
-     * 「退出 DSH Go（含容器）」's work: stop the engine, wait for it, shut the system container
-     * down (systemd's own shutdown, cut short after a minute). [onDone] gets whether the
-     * container is down; the caller then ends the app.
-     */
-    fun quit(onDone: (Boolean) -> Unit) {
-        runCatching { stop() }
-        thread(name = "dsh-quit", isDaemon = true) {
-            val deadline = SystemClock.elapsedRealtime() + 20_000
-            while ((process != null || phase == Phase.STARTING || phase == Phase.STOPPING) && SystemClock.elapsedRealtime() < deadline) {
-                Thread.sleep(200)
-            }
-            val down = synchronized(systemLock) {
-                !SystemContainer.running(app) || SystemContainer.stop(app) { log(it, "system") }
-            }
-            runtimeLogs.flush()
-            main.post { onDone(down) }
-        }
     }
 
     /** Selects a separate workspace index for the next launch; never opens either index here. */
@@ -654,6 +484,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 noteDns(GuestSetup.writeResolvConf(app, installer.rootfs), DnsConfigSource.START)
                 val storage = pendingPhoneStorage && PhoneStorage.isGranted(app) && PhoneStorage.binds().isNotEmpty()
                 PhoneStorage.syncShortcut(installer.rootfs, storage)
+                val system = systemEngine.beforeLaunch(safe, storage) { stopGen < gen && gen == runGen } ?: return@execute
                 // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
                 val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
                 val searchOverlay = !safe && SessionSearchGuest.writeFiles(installer.rootfs)
@@ -684,22 +515,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                         LastKnownGood.read(installer.rootfs)
                     } catch (_: Exception) {
                         null
-                    }
-                }
-                // The system container comes up before the launch is published: `process` stays
-                // null while its image unpacks or it boots, so a stop then is finished by the
-                // stop's own queued task. Already stopped: the publish below refuses this launch.
-                val system = systemEngine()
-                if (system.requested && !safe && stopGen < gen && gen == runGen) {
-                    val ready = runCatching {
-                        synchronized(systemLock) { prepareSystemContainer(if (storage) PhoneStorage.binds() else emptyList()) }
-                    }
-                    if (ready.isFailure) {
-                        PhoneControl.get(app).onEngineStopped()
-                        synchronized(this@RuntimeController) {
-                            if (stopGen < gen && gen == runGen) systemLaunchFailed(ready.exceptionOrNull()?.message ?: "container start")
-                        }
-                        return@execute
                     }
                 }
                 // startProcess advances runGen under this same monitor. Publish only while
@@ -733,8 +548,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 }
                 timeline.spawned()
                 val direct = directEngine()
-                p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed,
-                    system.requested, system.saved && system.failed, searchOverlay, authOverlay, speechOverlay) { actualDirect ->
+                p.systemLaunch = system
+                p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay) { actualDirect ->
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(installer.rootfs, storage, phone, pendingVisualReplies, actualDirect, p.system)
                 }
@@ -756,7 +571,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     }
                     // su missing or refused to run at all: same as a root launch that failed later.
                     if (launched?.system == true && stopGen < gen) {
-                        systemLaunchFailed(startupError ?: e.message ?: e.javaClass.simpleName)
+                        systemEngine.launchFailed(startupError ?: e.message ?: e.javaClass.simpleName)
                         return@execute
                     }
                     publishStartupFailure(startupError ?: e.message ?: e.javaClass.simpleName, ownerReleased = true)
@@ -840,10 +655,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     p.stop()
                     check(p.awaitExit(15_000)) { "runtime stop incomplete; retry reset after cleanup" }
                 }
-                // Its /root and DSH layer are binds into the runtime being deleted.
-                synchronized(systemLock) {
-                    if (SystemContainer.running(app)) check(SystemContainer.stop(app) { log(it, "system") }) { "system container did not stop" }
-                }
+                systemEngine.stopForReset()
                 // A finished waiter may have reported incomplete cleanup. Captured identities
                 // outlive its launcher; do not retire their rootfs while any still remain.
                 val cleanup = DshProcess(app, manifest, installer.rootfs, this).reapStrays()
@@ -1220,8 +1032,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             healthyAt = null
             log("[dsh-app] DSH exited with code $code", "system")
             val tail = synchronized(runTail) { runTail.toList() }
-            var f = CrashClassifier.classify(code, readyAt, SystemClock.elapsedRealtime(), System.currentTimeMillis(), tail, runSafe,
-                source.direct, source.system)
+            var f = CrashClassifier.classify(code, readyAt, SystemClock.elapsedRealtime(), System.currentTimeMillis(), tail, runSafe, source.direct, source.system)
             val startupError = source.startupError
             // A token deadline must not hide crash evidence already in the tail (#75); a silent
             // loader or a STOP that followed still ends as a plain startup failure.
@@ -1240,7 +1051,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 return
             }
             if (SafePolicy.directLaunchFailed(f, source.system)) {
-                systemLaunchFailed(f.summary ?: "exit $code")
+                systemEngine.launchFailed(f.summary ?: "exit $code")
                 return
             }
             if (SafePolicy.directLaunchFailed(f, source.direct)) {
@@ -1341,11 +1152,6 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         private const val K_DIRECT_ENGINE = "directEngine"
         /** Runtime version Direct failed to launch with (see [SafePolicy.directLaunchFailed]). */
         private const val K_DIRECT_FAILED = "directEngineFailedRuntime"
-        private const val K_SYSTEM_ENGINE = "systemEngine"
-        private const val K_DOCKER_TAKEOVER = "dockerTakeover"
-        private const val K_LAN_ACCESS = "systemLanAccess"
-        /** Runtime version the system container launch failed with; the next method until it changes or the user retries. */
-        private const val K_SYSTEM_FAILED = "systemEngineFailedRuntime"
         private const val MAIN_FAILURE_LOG = "failure-normal.log"
         private const val LATEST_FAILURE_LOG = "failure-latest.log"
 

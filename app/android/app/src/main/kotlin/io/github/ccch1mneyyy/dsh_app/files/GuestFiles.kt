@@ -29,7 +29,7 @@ object GuestFiles {
 
     /** Host file for an absolute guest [path]; null when it is not a readable regular file. */
     fun resolve(context: Context, path: String): File? {
-        val system = if (RuntimeController.get(context).engineInSystemContainer()) SystemContainer.layout(context).rootfs else null
+        val system = if (RuntimeController.get(context).systemEngine.engineInside()) SystemContainer.layout(context).rootfs else null
         return resolve(rootfs(context), path, PhoneStorage.hostRoot(), system)
     }
 

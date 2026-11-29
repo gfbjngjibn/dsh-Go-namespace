@@ -6,6 +6,7 @@ import '../../l10n/l10n.dart';
 import '../../runtime/local_footprint.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
+import '../../runtime/system_container_bridge.dart';
 import '../common/brief_notice.dart';
 import '../settings/settings_widgets.dart';
 import '../theme/app_icons.dart';
@@ -43,7 +44,7 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
   Future<void> _run(String action, {String? name, String? done}) async {
     setState(() => _working = true);
     try {
-      await ref.read(runtimeBridgeProvider).systemContainer(action, name: name);
+      await ref.read(systemContainerBridgeProvider).action(action, name: name);
       if (done != null && mounted) showBriefNotice(context, done);
     } catch (_) {
       if (mounted) showBriefNotice(context, context.l10n.phoneSystemActionFailed);
@@ -92,9 +93,9 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
     if (ok == true && mounted) await _run('restore', name: picked.name, done: l10n.phoneSystemRestoreDone);
   }
 
-  Future<void> _setDockerTakeover(bool value) => _setOption(() => ref.read(runtimeBridgeProvider).setDockerTakeover(value));
+  Future<void> _setDockerTakeover(bool value) => _setOption(() => ref.read(systemContainerBridgeProvider).setDockerTakeover(value));
 
-  Future<void> _setLanAccess(bool value) => _setOption(() => ref.read(runtimeBridgeProvider).setLanAccess(value));
+  Future<void> _setLanAccess(bool value) => _setOption(() => ref.read(systemContainerBridgeProvider).setLanAccess(value));
 
   Future<void> _setOption(Future<void> Function() change) async {
     setState(() => _working = true);
@@ -132,15 +133,15 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final status = ref.watch(localRuntimeProvider).status;
-    if (status.systemImage == null) return const SizedBox.shrink();
-    final busy = _working || status.systemContainerBusy;
-    final installed = status.systemImageInstalled != null;
-    final running = status.systemContainerRunning;
+    if (status.system.image == null) return const SizedBox.shrink();
+    final busy = _working || status.system.busy;
+    final installed = status.system.imageInstalled != null;
+    final running = status.system.running;
     // Stopping the container would take the engine down with it: stop the engine first.
-    final engineInside = status.systemEngineActive;
+    final engineInside = status.system.engineActive;
     final runtimeReady = !status.runtimeMissing && status.phase != RuntimePhase.installing;
-    final storage = status.systemStorage;
-    final backups = status.systemBackups;
+    final storage = status.system.storage;
+    final backups = status.system.backups;
     return SettingsSection(
       title: l10n.phoneSystemContainer,
       children: [
@@ -156,7 +157,7 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
         ),
         InfoRow(
           label: l10n.phoneSystemImage,
-          value: shortSystemVersion(status.systemImageInstalled ?? status.systemImage),
+          value: shortSystemVersion(status.system.imageInstalled ?? status.system.image),
           mono: true,
         ),
         if (running)
@@ -190,14 +191,14 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
           SettingsSwitchTile(
             title: l10n.phoneSystemDockerTakeover,
             subtitle: l10n.phoneSystemDockerHint,
-            value: status.dockerTakeover,
+            value: status.system.dockerTakeover,
             onChanged: busy ? null : _setDockerTakeover,
           ),
         if (installed)
           SettingsSwitchTile(
             title: l10n.phoneSystemLanAccess,
             subtitle: l10n.phoneSystemLanAccessHint,
-            value: status.lanAccess,
+            value: status.system.lanAccess,
             onChanged: busy ? null : _setLanAccess,
           ),
         if (installed)
@@ -248,7 +249,7 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
           subtitle: l10n.phoneQuitAllHint,
           danger: true,
           chevron: false,
-          onTap: () => ref.read(runtimeBridgeProvider).quit(),
+          onTap: () => ref.read(systemContainerBridgeProvider).quit(),
         ),
       ],
     );

@@ -30,13 +30,9 @@ import kotlin.concurrent.thread
  * carrying this launch's token; then it is MCP over newline-delimited JSON-RPC, served by
  * [McpServer]. A per-launch random socket name keeps other apps from squatting it.
  *
- * Fallback: TCP + token, opened only when asked (see [PhoneControl]); the peer uid is checked
- * through /proc/net/tcp when readable. It listens on loopback and, when the system container's
- * bridge exists, on the bridge gateway: abstract unix sockets are scoped to a network namespace,
- * so the container's guest relay cannot reach this app's abstract socket and joins over the
- * bridge instead, and only from the container's subnet (dshns also drops anything else sent
- * to the gateway). Any app can reach loopback, so the fallback is weaker and used only when
- * the abstract socket turns out unreachable.
+ * Fallback: loopback TCP + token, opened only when asked (see [PhoneControl]); the
+ * peer uid is checked through /proc/net/tcp when readable. Any app can reach loopback, so this
+ * is weaker and used only on devices where the abstract socket turns out unreachable.
  *
  * Same-uid code (anything in the rootfs) gets past both checks by design: the real gate is the
  * person's tap on the confirmation.
@@ -85,7 +81,6 @@ class PhoneBridge(
         var port: Int? = null
         if (withTcp || name == null) {
             tcp = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).also { port = it.localPort }
-            tcpBridge = bindBridge(port!!)
         }
         running = true
         authed.set(0)
@@ -93,9 +88,8 @@ class PhoneBridge(
         endpoint = ep
         local?.let { s -> thread(name = "dsh-phone-accept", isDaemon = true) { acceptLocal(s, token) } }
         tcp?.let { s -> thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, token) } }
-        tcpBridge?.let { s -> thread(name = "dsh-phone-accept-tcp-bridge", isDaemon = true) { acceptTcp(s, token, containerOnly = true) } }
-        log("[dsh-app] phone bridge listening" + (name?.let { " on @$it" } ?: "") + (port?.let { " and 127.0.0.1:$it" } ?: "") +
-            (tcpBridge?.let { " and $BRIDGE_HOST:$port" } ?: ""))
+        log("[dsh-app] phone bridge listening" + (name?.let { " on @$it" } ?: "") + (port?.let { " and 127.0.0.1:$it" } ?: ""))
+        port?.let { openGateway(it, token) }
         return ep
     }
 
@@ -104,26 +98,14 @@ class PhoneBridge(
     fun addTcp(): PhoneGuest.Endpoint? {
         val ep = endpoint ?: return null
         if (!running) return null
-        if (ep.tcpPort != null) {
-            // The container may have come up after start(): bind the bridge gateway now.
-            if (tcpBridge == null) {
-                tcpBridge = bindBridge(ep.tcpPort)
-                tcpBridge?.let { b ->
-                    thread(name = "dsh-phone-accept-tcp-bridge", isDaemon = true) { acceptTcp(b, ep.token, containerOnly = true) }
-                    log("[dsh-app] phone bridge: added $BRIDGE_HOST:${ep.tcpPort}")
-                }
-            }
-            return ep
-        }
+        if (ep.tcpPort != null) return ep
         val s = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         tcp = s
-        tcpBridge = bindBridge(s.localPort)
         val next = ep.copy(tcpPort = s.localPort)
         endpoint = next
         thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, ep.token) }
-        tcpBridge?.let { b -> thread(name = "dsh-phone-accept-tcp-bridge", isDaemon = true) { acceptTcp(b, ep.token, containerOnly = true) } }
-        log("[dsh-app] phone bridge: added TCP fallback on 127.0.0.1:${s.localPort}" +
-            (tcpBridge?.let { " and $BRIDGE_HOST:${s.localPort}" } ?: ""))
+        log("[dsh-app] phone bridge: added loopback fallback on 127.0.0.1:${s.localPort}")
+        openGateway(s.localPort, ep.token)
         return next
     }
 
@@ -177,31 +159,32 @@ class PhoneBridge(
     }
 
     /**
-     * The gateway's listener died with the container's network (the container restarted under
-     * a running bridge): [addTcp] binds the new one.
+     * Our fork's system container: the TCP fallback also listens on the container's bridge
+     * gateway while the container is up (it comes up before the bridge), for the container's
+     * subnet only. Abstract unix sockets are scoped to a network namespace, so the guest relay in
+     * the container cannot reach the app's abstract socket and joins over the bridge instead.
      */
-    @Synchronized
-    private fun forgetBridge(s: ServerSocket) {
-        if (tcpBridge !== s) return
-        runCatching { s.close() }
-        tcpBridge = null
+    private fun openGateway(port: Int, token: String) {
+        val s = ContainerGateway.bind(port) ?: return
+        tcpBridge = s
+        thread(name = "dsh-phone-accept-tcp-bridge", isDaemon = true) { acceptTcp(s, token, containerOnly = true) }
+        log("[dsh-app] phone bridge: also on ${ContainerGateway.HOST}:$port for the system container")
     }
 
-    /** [containerOnly]: the bridge gateway's socket, which serves the system container's subnet only. */
+    /** [containerOnly]: the container gateway's socket ([openGateway]). */
     private fun acceptTcp(s: ServerSocket, token: String, containerOnly: Boolean = false) {
         while (current(token)) {
             val sock: Socket = try {
                 s.accept()
             } catch (e: Exception) {
                 if (current(token)) log("[dsh-app] phone bridge: tcp accept failed: ${e.message}")
-                if (containerOnly) forgetBridge(s)
                 return
             }
             if (!current(token)) {
                 runCatching { sock.close() }
                 return
             }
-            if (containerOnly && !fromContainer(sock.inetAddress)) {
+            if (containerOnly && !ContainerGateway.fromContainer(sock.inetAddress)) {
                 log("[dsh-app] phone bridge: refused a connection from ${sock.inetAddress.hostAddress} (not the system container)")
                 runCatching { sock.close() }
                 continue
@@ -321,21 +304,6 @@ class PhoneBridge(
                 if (buf.size() >= max) throw java.io.IOException("line too long")
                 buf.write(b)
             }
-        }
-
-        /** The system container's bridge gateway; binding it fails when that container is off. */
-        const val BRIDGE_HOST = "10.213.0.1"
-
-        /** A peer in the system container's subnet (10.213.0.0/16). TCP cannot fake its source and still connect. */
-        fun fromContainer(address: InetAddress?): Boolean {
-            val bytes = (address as? java.net.Inet4Address)?.address ?: return false
-            return bytes[0] == 10.toByte() && bytes[1] == 213.toByte()
-        }
-
-        private fun bindBridge(port: Int): ServerSocket? = try {
-            ServerSocket(port, 8, InetAddress.getByName(BRIDGE_HOST))
-        } catch (_: Exception) {
-            null
         }
 
         /** The uid owning the client end of a loopback connection, from /proc/net/tcp{,6}; null if unknown. */
