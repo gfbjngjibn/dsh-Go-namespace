@@ -1219,7 +1219,7 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - **结果**：相对上游改动的上游文件从 39 个降到 29 个，其中 7 个是生成物（交给本机合并规则），要手合的 22 个；上次冲突过的 `i18n_strings.xml`×2、`11-faq.md`×2、`GuestFilesTest`、`rtbuild.py` 都不在了。我们自己的文件 40 个。
 - 剩下的（§6 讨论里的 C 类，没做）：`RuntimeController`、`DshProcess` 的系统容器代码收进自己的类、只留一行调用；`PhoneControl` 那 3 处挪到 `PhoneBridge`；`RuntimePlugin` + `runtime_bridge.dart` 开自己的 channel。
 
-## 20. 减少和上游的冲突：C（2026-11-13，第十三个会话，**没提交**，等审）
+## 20. 减少和上游的冲突：C（2026-11-13，第十三个会话；审完修完后 2026-11-29 提交 `8672d01b`、`65607669` 并推送）
 
 用户定：这一轮做完留文档、不提交，之后开新对话让 Fable 审。做法是把嵌在上游文件里的系统容器代码收进我们自己的文件，上游文件里只留构造和一行调用。改动都在工作区（未暂存），新文件 4 个（未跟踪）。
 
@@ -1280,7 +1280,7 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - **改法**（用户看了说"把那个改了吧，反正到时候审出来也要改的"）：负向前瞻里加上 `[net] `，正则现在是 `^\[dshns] (?!exec pid=|join |\[net] ).+`。`dshns exec` 打的 `[net]` 行只有两种：每次都打的 `forwarding`，和中继在某个连接上进不了容器 netns 的 `[net] relay: enter the container netns: …`（只影响那一个连接，引擎不会因此退出）；中继真正起不来的那几行（`relay: cannot listen …` 等）是不带 `[net]` 的 `die()`，仍然算。`SystemModeTest.theRelaysForwardingNoteIsNotALaunchFailure` 用的是真机入口二那次的原始尾部：只有 forwarding 和 PID 行、退出码 1 时不算启动失败；后面有 `[dshns] exec /usr/bin/env: …` 时算，而且摘要是这一行（旧正则下这两条都不成立）。Kotlin 全量 2291 个、0 失败。
 - **没上真机**：平板上的 APK 11130133 不含这处修改；这条路径的真机行为（入口二）上面已经测过，改的只是哪一行算证据，单元测试用的就是那次的原始输出。下次打 APK 时会带上。
 
-## 21. 审查（Fable）和 R1 的修复（2026-11-29，第十三个会话续，**没提交**）
+## 21. 审查（Fable）和 R1 的修复（2026-11-29，第十三个会话续，已提交推送）
 
 用户开新对话让 Fable 审了 §20 的改动（含 `CrashClassifier` 那处），结论是"有条件合并"：C 类重构本身等价，但「容器先于 phone bridge 启动」带进一个回归（R1），要修；另外要求下次打 APK 时在真机上确认 `CrashClassifier` 的修改。审查逐项核对过、认为等价的：`SystemEngine` 的偏好键、锁、`launchFailed` 的三处调用都在监视器内、`quit`/`action`/`stopForReset`；`DshProcess.start()` 的启动方式选择和回退原因；`SystemExec.stop`（只多了 10 秒超时）；`SystemPlugin` 和 Dart 的方法名、参数、错误码、status 的 11 个键；去掉 `forgetBridge` 和补绑；不再调 `onEngineStopped()`；`[net]` 的排除。
 
