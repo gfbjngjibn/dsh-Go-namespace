@@ -3764,6 +3764,11 @@ class L10nZh extends L10n {
   String get chatBackgroundTaskMessage => '后台任务消息';
 
   @override
+  String chatHeaderJobs(int count) {
+    return '$count 个后台任务';
+  }
+
+  @override
   String get chatDeclineQuestion => '不回答';
 
   @override
@@ -5171,6 +5176,35 @@ class L10nZh extends L10n {
 
   @override
   String get companionLogOlder => '加载更早的记录';
+
+  @override
+  String companionLogSteps(int count) {
+    return '$count 步';
+  }
+
+  @override
+  String get companionLogFilterAll => '全部';
+
+  @override
+  String get companionLogFilterMedia => '图片和文件';
+
+  @override
+  String get companionLogFilterScreen => '她看屏说的';
+
+  @override
+  String get companionLogSearch => '搜索聊天记录';
+
+  @override
+  String get companionLogNoMatch => '没有找到相关的记录。';
+
+  @override
+  String get companionLogScreenTag => '看屏';
+
+  @override
+  String get companionLogExpand => '展开聊天记录';
+
+  @override
+  String get companionLogCollapse => '回到小屋';
 
   @override
   String get companionMenuHistory => '查看聊天记录';
@@ -10077,6 +10111,33 @@ class L10nZh extends L10n {
   String get featuresPermissionResetDefault => '恢复默认';
 
   @override
+  String get feelSection => '声音与触感';
+
+  @override
+  String get feelHaptics => '触感反馈';
+
+  @override
+  String get feelHapticsHint => '点按、切换、长按时轻轻震动';
+
+  @override
+  String get feelStreamHaptics => '回复输出时轻震';
+
+  @override
+  String get feelStreamHapticsHint => '回复一段段出来时，跟着轻轻震动';
+
+  @override
+  String get feelSounds => '界面音效';
+
+  @override
+  String get feelSoundsHint => '发送、长回复完成、等你确认、出错和语音开关时的提示音；手机静音时不响';
+
+  @override
+  String get searchKwFeelHaptics => '震动,振动,触感,触觉,马达,线性马达,haptic';
+
+  @override
+  String get searchKwFeelSounds => '声音,音效,提示音,完成提示,静音,sound';
+
+  @override
   String get fileImageName => '图片';
 
   @override
@@ -10561,6 +10622,12 @@ class L10nZh extends L10n {
 
   @override
   String get hubTabSubagents => '子代理';
+
+  @override
+  String get hubTabJobs => '后台';
+
+  @override
+  String get hubSessionJobs => '后台任务';
 
   @override
   String get hubPlugins => '插件';
@@ -15586,6 +15653,23 @@ class L10nZh extends L10n {
   String get pluginsSettingsReadOnly => '这台主机的设置是只读的';
 
   @override
+  String get pluginsImportLocal => '从本地导入';
+
+  @override
+  String pluginsImportLocalConfirm(String name, String version) {
+    return '包名：$name · 版本：$version\n\n插件代码会在这台手机的本机引擎中运行。\n\n请只安装你信任的软件包。';
+  }
+
+  @override
+  String get pluginsImportLocalInvalid => '请选择用 npm pack 打包的 .tgz DSH 插件。';
+
+  @override
+  String get pluginsImportLocalTooLarge => '软件包过大：压缩包不能超过 32 MB，解压后不能超过 128 MB。';
+
+  @override
+  String get pluginsImportLocalReadFailed => '没能读取或保存软件包，请重新选择文件。';
+
+  @override
   String get pluginsImportLocalOnly => '只能导入到本机';
 
   @override
@@ -17067,6 +17151,181 @@ class L10nZh extends L10n {
   String plugViewGalleryPicture(int index) {
     return '第 $index 张';
   }
+
+  @override
+  String get pullRequestRowTitle => 'PR';
+
+  @override
+  String get pullRequestDraft => '草稿';
+
+  @override
+  String get pullRequestMerged => '已合并';
+
+  @override
+  String get pullRequestClosed => '已关闭';
+
+  @override
+  String get pullRequestOpen => '开着';
+
+  @override
+  String pullRequestChecksShort(int passed, int total) {
+    return 'CI $passed/$total';
+  }
+
+  @override
+  String get pullRequestConflicts => '有冲突';
+
+  @override
+  String get pullRequestChangesRequested => '要求修改';
+
+  @override
+  String get pullRequestApproved => '已批准';
+
+  @override
+  String get pullRequestReviewRequired => '待审';
+
+  @override
+  String get pullRequestSignInValue => '登录后可看';
+
+  @override
+  String get pullRequestNoAccessValue => '看不到仓库';
+
+  @override
+  String get pullRequestRateLimitedValue => 'GitHub 限流';
+
+  @override
+  String get pullRequestCiFailing => '有检查失败';
+
+  @override
+  String get pullRequestCiRunning => '检查进行中';
+
+  @override
+  String get pullRequestCiPassing => '检查全部通过';
+
+  @override
+  String get pullRequestCiCancelled => '有检查被取消';
+
+  @override
+  String get pullRequestChecks => '检查';
+
+  @override
+  String pullRequestChecksFailed(int count) {
+    return '$count 项失败';
+  }
+
+  @override
+  String pullRequestChecksRunning(int count) {
+    return '$count 项进行中';
+  }
+
+  @override
+  String pullRequestChecksPassed(int count) {
+    return '$count 项通过';
+  }
+
+  @override
+  String pullRequestChecksCancelled(int count) {
+    return '$count 项取消';
+  }
+
+  @override
+  String pullRequestChecksSkipped(int count) {
+    return '$count 项跳过';
+  }
+
+  @override
+  String get pullRequestChecksNone => '这个提交没有检查';
+
+  @override
+  String get pullRequestChecksTruncated => '只列出了前 100 项';
+
+  @override
+  String pullRequestChecksShowRest(int count) {
+    return '其余 $count 项';
+  }
+
+  @override
+  String get pullRequestChecksHideRest => '收起';
+
+  @override
+  String get pullRequestReview => '评审';
+
+  @override
+  String get pullRequestReviewNone => '还没有人评审';
+
+  @override
+  String get pullRequestReviewWaiting => '等待评审';
+
+  @override
+  String get pullRequestMerge => '能否合并';
+
+  @override
+  String get pullRequestMergeReady => '可以合并';
+
+  @override
+  String get pullRequestMergeConflicts => '有冲突，要先解决';
+
+  @override
+  String get pullRequestMergeBlocked => '被分支保护拦着';
+
+  @override
+  String pullRequestMergeBehind(String base) {
+    return '落后于 $base';
+  }
+
+  @override
+  String get pullRequestMergeUnknown => 'GitHub 还在计算';
+
+  @override
+  String get pullRequestOpenOnGitHub => '在 GitHub 打开';
+
+  @override
+  String get pullRequestOpenFailed => '没能打开浏览器';
+
+  @override
+  String get pullRequestRefresh => '刷新';
+
+  @override
+  String get pullRequestStale => '暂时连不上 GitHub，下面是上次查到的。';
+
+  @override
+  String pullRequestRateLimited(String time) {
+    return '没登录时 GitHub 对同一网络每小时只给 60 次请求，$time 后恢复。登录后每小时 5000 次。';
+  }
+
+  @override
+  String pullRequestSignInNeeded(String repo) {
+    return '$repo 可能是私有仓库，登录 GitHub 后才能看到它的 PR 和检查。';
+  }
+
+  @override
+  String pullRequestNoAccess(String login, String repo) {
+    return 'GitHub 账号 @$login 看不到 $repo。组织的仓库可能要先在 GitHub 上批准这个应用，或者换一个有权限的账号。';
+  }
+
+  @override
+  String get pullRequestSignIn => '登录 GitHub';
+
+  @override
+  String get pullRequestSwitchAccount => '换个账号';
+
+  @override
+  String pullRequestSignedIn(String login) {
+    return '用 GitHub 账号 @$login 查询';
+  }
+
+  @override
+  String get pullRequestAnonymous => '没登录 GitHub：只能看公开仓库，GitHub 对同一网络每小时只给 60 次请求';
+
+  @override
+  String get pullRequestSignOut => '退出';
+
+  @override
+  String get pullRequestSignInTitle => '登录 GitHub 查看 PR';
+
+  @override
+  String get pullRequestSignInLead =>
+      '登录后能看私有仓库的 PR 和 CI。GitHub 的 repo 权限也包括写入，App 只用它读 PR、检查和评审；令牌只存在这台设备上，只发给 api.github.com。不用了可以在 GitHub 的「Settings › Applications」里撤销。';
 
   @override
   String get readListUpdating => '更新中 · 上次结果';
@@ -20531,6 +20790,21 @@ class L10nZh extends L10n {
 
   @override
   String get shellPanelNoPlugins => '这段对话还没有插件面板';
+
+  @override
+  String shellPanelTokensUsed(String tokens) {
+    return '已用 $tokens tokens';
+  }
+
+  @override
+  String shellPanelMore(int count) {
+    return '还有 $count 个';
+  }
+
+  @override
+  String shellPanelTodosLeft(int count) {
+    return '还有 $count 项待办';
+  }
 
   @override
   String get shellQuickPanel => '快捷入口';
