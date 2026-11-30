@@ -1378,3 +1378,26 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
   4. **tawcroot（存量的验证）**：诊断页临时关掉「系统容器启动」→ 启动 → `direct: moved 1 PRoot links to real files in 193 ms` → `launch method: tawcroot`，引擎 1.6 秒起来（兼容启动约 6 秒）。打开开关（检查全部满足）→ 回到 `system`。
   5. 收尾：两棵树再数一遍，只有 `cx.sh` 以 root 塞进去的 `/tmp/x.sh` 是 `s0`，修了 `cx.sh` 后它也是 App 的标签；容器里 systemd `running`、0 个失败单元，Docker 29.1.3 跑通 `alpine`，时区 CST；relay 连着网关。
 - 没测：`dshns run`（备份、恢复）带 `--level` 后的实际运行（代码和 `start` 走同一处）；`GuestFiles` 预览容器里经链接的文件（同一条规则，没单独测）。
+
+## 24. 伙伴小屋装不上第一个工坊伙伴；打包改成带上伙伴素材包（2026-11-30，第十四个会话，没改代码，用户说"打包设定改成一起带上"，交接文档已提交推送）
+
+用户合上游时发现：伙伴小屋没有默认伙伴（我们打包一直 `--no-companion`），去创意工坊下载伙伴时提示"要先在伙伴小屋里请过一位角色，才能装别的伙伴。"，绕成死循环。这次换了设备：一加 15 PLK110（§2），装的也是 APK 11292002。
+
+### 原因
+
+- 工坊的伙伴包只有 `character/`（`companion_pack.dart` 对工坊包禁止 `runtime/`）。装第一位时，Live2D 运行库要么取自已装伙伴的 `runtime/`（`companion_pack.dart:639`），要么取自 App 自带的 `assets/companion/whale-girl.zip`（`workshop_repository.dart:141-143`）。我们的包两样都没有：`loadBundledCompanionPack()` 返回 null，于是 `rethrow`，报 `workshop_runtime_missing`。
+- 这句提示说的是"先请一位角色"，其实缺的是运行库；小屋的空页面不管有没有运行库都显示「去创意工坊找一位」（`companion_page.dart`，`tertiary: ref.read(workshopAvailableProvider) ? …`）。酒馆 Live2D 和伙伴悬浮窗也靠同一份运行库。
+- 上游正式版带着 whale-girl.zip，所以正式版用户遇不到；上游 main `0e60e06f5`、v1.5.0（`f1e83213`）这段代码没变。
+- 设备上看到的：APK 的 `assets/companion/` 里没有 whale-girl.zip；`files/companion/` 只有 `memory.sqlite`、`notice-rate.sqlite`；工坊下载缓存里的大肥鱼包（`files/workshop/downloads/7edb160a….zip`）20 个文件全在 `character/` 下。
+
+### 处理
+
+- 下载上游 v1.5.0 正式版 `dsh-go-1.5.0-arm64.apk`（sha256 `705a2e43…2c97`，和发布页的 `SHA256SUMS` 一致），取出 `assets/flutter_assets/assets/companion/whale-girl.zip`（sha256 `3aff0e7e…68a8`）：运行库摘要按 `runtimeDigest()` 的算法算出来是 `20e4e35c…2e81`，等于 `companionRuntimeDigest`；`character/character.json` 和 `tooling/companion/whale-girl.character.json` 相同。
+- 用 `exec-in` 放到手机的 `/sdcard/Download/whale-girl.zip`（ColorOS 的文件选择器搜不到它，媒体库没扫到），用户在小屋「导入素材包」里手动选中导入。之后 `files/companion/pack/` 有 `runtime/`（Core、framework、shaders）和 `character/`，小屋里显示鲸鱼娘。之后从工坊装伙伴我没试（会把鲸鱼娘换下放进收纳架），按代码会复用这份运行库。
+- 打包：同一个 zip 放到 `~/keys/dsh-go/companion-pack-whale-girl.zip`（`build-apk.sh` 默认读这里），跑了一次 `tooling/companion_pack.py place`，`app/assets/companion/whale-girl.zip` 已就位，`git status` 干净（`app/.gitignore` 挡着）。以后打包不加 `--no-companion`（§2 改了）。还没用它打过 APK。
+
+### 工坊目录和 b23 短链（用户问的）
+
+- 目录来自 `https://go.dshtui.com/market/workshop.json`（`workshop_dependencies.dart:24`，编译期 `DSH_WORKSHOP_ORIGIN` 可改），带 ETag 拉取、缓存在 `files/workshop/catalog.json`，拒收比缓存旧、或把撤下的条目放回来的目录。手机上那份 104 个条目，生成于 2026-11-30 04:54Z。
+- 代码里的 b23 只有 `AppInfo.authorBilibiliUrl = 'https://b23.tv/9WBns6Y'`（关于页作者链接，测试里断言了；v1.5.0 也是）。目录里 5 个条目带 b23：`source` 字段是小肥鱼、卡拉彼丘米雪儿，简介里是阿米娅、大肥鱼-标准体型、大肥鱼-小体型；都是投稿人填的，客户端对 `source` 只查 https 和主机名。2026-11-30 测试 6 个都 302 能跳，目标带分享追踪参数（大肥鱼那条还带分享人的 `buvid`、`mid`）。
+- 用户让把两件事写成上游 issue，只"把问题指出来"，由用户自己发。
