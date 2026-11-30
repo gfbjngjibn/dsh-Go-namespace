@@ -1465,11 +1465,55 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 ### Landlock（用户："平板上怎么没出这个问题，难不成平板上的内核开了这个选项"）
 
 - 一加 15 的内核版本串是 `6.12.23-android16-5-g1fdec1073c8f-ab14367805-4k`（`kleaf@build-host`），但 `/proc/config.gz` 里我们要的容器选项全是 `=y`（`CGROUP_PIDS`、`NF_TABLES`、`IP_SET`、`VXLAN`、`MACVLAN`、`IPVLAN`、`BRIDGE_NETFILTER`、`CHECKPOINT_RESTORE`、`AUTOFS_FS`），原厂 GKI 不会这样：是补过的内核（`Download` 里有当天的 `AnyKernel3_droidspaces-op15r2-full_6.12.23_….zip`）。**前面说它是"原厂内核"是错的**。`CONFIG_SECURITY_LANDLOCK is not set`，`CONFIG_LSM` 里虽然列着 landlock 也没用；`landlock-run --probe` 退出 125。
-- 平板：11-03（还没刷自编内核）在 Google 编的 GKI `6.12.58-android16-6` 上测过 `--probe` 是 "fully enforced"（§6b），所以那版 GKI 配置开着 Landlock；11-07 起的自编内核是在 GKI 配置上加选项（§9），应该保留了。平板没在线，没复查。
-- 所以是内核配置的差别，不是 App 的问题；`SystemCheck` 不检查 Landlock，提示词按"有 Landlock"写。
+- ~~平板：11-03（还没刷自编内核）在 Google 编的 GKI 上测过~~（**这句错了**，用户让去编内核的项目 `/mnt/d/oneplus_sm8850` 核实）：平板 09-24 起就跑着用户自编的第一版内核（版本串故意和原厂相同），11-03 的 `--probe`（§6b）测的是它。核实结果：
+  - 平板源码 `~/oneplus_sm8850_build/source/cctv18_pad3pro`（`oneplus/sm8850_b_16.0_pad_3_pro`，HEAD `3edd99dd2`，6.12.58 / android16-6）提交里的 `arch/arm64/configs/gki_defconfig` 第 756 行就是 `CONFIG_SECURITY_LANDLOCK=y`；构建追加的 67 行和 `build.sh`、profile、第二轮配置片段里都没有 Landlock。
+  - 平板各版构建产物 `out_pad3pro/.config`、`baseline/pad3pro_gen1/.config`、`out_pad3pro2/.config`（现在刷着的）都是 `=y`；11-07 刷第二版后在设备上读的 `audit/pad3pro2/device_check_gen2_20261107/config.txt` 也是 `=y`。平板原厂内核（ab15072794，从 09-24 备份的 `boot_a.img` 用 `extract-ikconfig` 取出）同样 `=y`。
+  - 一加 15 源码 `source/cctv18`（`oneplus/sm8850_v_16.0.0_oneplus_15`，HEAD `1fdec1073`，6.12.23 / android16-5）的 `gki_defconfig` 里没有这一行（`security/landlock` 的代码在）；原厂内核（`device_baseline_stock/proc_config.gz`）、`baseline/op15_gen1`、`out_op15r2`（现在刷着的）、今天刷入后设备上读的配置，都是 `is not set`。
+- 所以平板的 Landlock 不是用户自己开的，是那个 GKI 分支的默认配置带的；一加 15 的分支没带。不是 App 的问题；`SystemCheck` 不检查 Landlock，提示词按"有 Landlock"写。
 
 ### 测试脚本的 uid（用户："这个 uid 能不能改成动态获取的"）
 
 - `cx.sh`、`systest.sh`、`runfail.sh`、`sigpipe.sh` 和 README 的解镜像步骤原来写死平板的 10346。改成在设备上读 App 数据目录的属主：`stat -c %u /data/user/0/io.github.ccch1mneyyy.dsh_app`（`cx.sh` 在 heredoc 里读，设备端脚本在开头读）。`trace.sh` 经 `cx.sh`，不用改。
 - 验证：`bash -n`/`sh -n` 都过；一加 15 上仓库里的 `cx.sh`、`trace.sh` 直接能用，设备端的两种写法都取到 10436。`systest.sh`、`sigpipe.sh`、`runfail.sh` 没整套跑（前两个要停用户的容器、先解测试镜像）。
 - 中途一次本机命令写坏了（Python heredoc 被 README 片段里的 `EOF` 行截断，后面几行被 bash 执行）：`adb` 不在 PATH 里，没碰到设备，本地也没有留下文件。
+
+## 26. relay 改由 dshns 在网关上转发（2026-11-30，第十五个会话续；第一版上机发现问题，第二版上机通过；用户说"提交吧"，代码提交为 `119d2023b`，没推送）
+
+用户："relay 用 dshns 转发来修，代码写好之后打包，然后就可以停了，我得把手机拿走一段时间，暂时不能真机测"。起因见 §25「relay 连不上的原因」：VPN 覆盖 App 时，Android 给 App 的 uid 加 eBPF `IIF_MATCH`，App 自己在 `10.213.0.1:<端口>` 上的监听收不到从 `dsh-br0` 来的包。
+
+### 做法
+
+- `dshns exec` 加 `--gateway PORT`（`gateway_relay`）：exec 以 root 在宿主 netns 里监听 `10.213.0.1:PORT`（root 没有 `IIF_MATCH`），从容器 init 的 `uid_map`/`gid_map`（`0 U 1`）读出 App 的 uid/gid、带上 init 的附加组；每个连接的子进程降到 App 的 uid 后连宿主的 `127.0.0.1:PORT`（lo 不受 `IIF_MATCH` 限制）。（第一版是整个转发进程先降权再 accept，上机发现不行，见本节末尾「第一次上机」。）降到 App 的 uid 是为了让 `PhoneBridge.acceptTcp` 的 `loopbackPeerUid` 检查照常通过（它拒绝别的 uid），App 那边不用放宽。生命周期和 `--forward` 共用一根 `alive` 管道：exec（引擎）退出，转发进程就退出、端口释放。失败（读不到 id、端口被占）只记一行 `[net] phone bridge: …`，不影响引擎启动（只是没有手机工具）。只有容器能到网关地址（monitor 的 `INPUT -d 10.213.0.1 ! -i dsh-br0 -j DROP`），连接里还有 bridge 的 token。
+- 顺带：`relay_listen` 接受地址参数；`relay_one` 在 `netns_fd < 0` 时不进容器 netns；`--forward` 的那行日志从子进程挪到父进程打印（文字不变，`CrashClassifier` 照样忽略 `[net]` 行）。
+- App：`SystemContainer.bridgePort(prootRootfs)` 从这次启动的 `bridge.json` 读 `tcpPort`（`PhoneControl.prepareLaunch` 在 `DshProcess.start` 之前写好；安全模式下没有这个文件 → null）；`DshProcess` 系统容器分支把它作为 `execCommand(…, gatewayPort)` 传给 `--gateway`。`PhoneBridge.start()` 不再自己绑网关（端口留给 dshns）；`addTcp()` 仍然自己绑（第一次用系统容器、bridge 起来时还没有 TCP 的那一次，dshns 已经在跑，没法转发这个新端口；有 VPN 时这一次照旧连不上，下次启动起 bridge 就带 TCP 了）。上游的 `PhoneControl.kt` 没动。
+- `bridge.json` 残留旧端口（`prepareLaunch` 失败的那条路径）时，转发只是连到 App 自己 lo 上的一个端口；手机上任何 App 本来就能连 lo，不多开放什么。
+
+### 验证（本机）
+
+- `dshns.c`：NDK aarch64 静态编译、x86_64 语法检查都开 `-Wall -Wextra -Werror`，过。
+- 本机测试程序（临时目录，不进仓库）把 `dshns.c` 包进来：`relay_listen("127.0.0.2", P)` + `relay_serve(…, netns -1, …)` 转发到 `127.0.0.1:P`，双向收发、客户端关闭传到对端、关掉 `alive` 后转发进程退出、端口能重新绑上；`mapped_root` 在 `unshare -Ur` 的 `0 1000 1` 映射上读出 1000/1000。降 uid 那一步要 root，没测。
+- Kotlin 全量 **2529** 个过（新增 `execWithAGatewayOffersThePhoneBridgeToTheContainer`、`theBridgePortIsThisLaunchsBridgeJson`）。
+- `runtime/build-runtime.sh --system-only arm64-v8a`：系统镜像字节不变（`2fd14d58…`，版本仍是 `s1-…-9f6b099edbf4`），launcher `60efabd2…` → **`d5883ad0…`**（`system.json` 里）。launcher 变了，所以装上后第一次启动引擎会重启一次容器。
+- APK **11301638（1.5.0）**，sha256 `80306a21…2514`，337.5 MB，带伙伴素材包；包里 `system.json` 的 launcher 是 `d5883ad0…`。Gradle 同样临时用环境变量的代理，打完删掉了 `init.d`；`pubspec.lock` 没变。**还没装到任何设备上。**
+
+### 真机上要看的（用户拿回手机后）
+
+1. 装 APK、打开 App：日志里应有 `system container … restarting it`（签名变了）、`[dshns] [net] forwarding 10.213.0.1:P to the app's 127.0.0.1:P`，**不再有** `phone bridge: also on 10.213.0.1:P`。
+2. 一加 15（开着 v2rayNG）：`[phone-relay]` 不再一直 `connect timeout`；`/proc/net/tcp6` 里有 `10.213.0.2 → 10.213.0.1:P` 的 ESTABLISHED（宿主侧那条属 uid 0），以及转发进程到 `127.0.0.1:P` 的连接（属 App 的 uid）；没有 `phone control: DSH did not connect` 和 `refused a tcp connection from uid`。agent 用一次 `mcp__phone__screen`。
+3. 平板（没 VPN）：同样连上，手机操控照常。
+4. 停止 / 重启引擎后，网关端口跟着释放（`ss`/`tcp6` 里旧端口的 LISTEN 消失）。
+
+### 第一次上机（用户："真机应该可以连了，试试"；一加 15，v2rayNG 开着）
+
+- 装 APK 11301638：`[dshns] [net] forwarding 10.213.0.1:38469 to the app's 127.0.0.1:38469`，没有 `also on`；relay 不再 `connect timeout`；`tcp` 里网关监听属 uid 0、容器到网关的连接 ESTABLISHED、转发进程到 `127.0.0.1` 的连接属 10436；没有 `did not connect`、`refused`、`bad token`。
+- 但让 agent 用一次 `screen`（新对话，英文消息）：它说本会话的 `phone` MCP 服务是 `disconnected`，拿不到工具。网关上堆了一串 FIN_WAIT1 的连接，**属 uid 10436**。
+- 原因：`accept()` 把新连接的 uid 设成**执行 accept 的进程**的（内核 `sock_graft`：`sk->sk_uid = SOCK_INODE(parent)->i_uid`），`IIF_MATCH` 又是逐包按套接字的 uid 查。第一版整个转发进程先降到 10436 再 accept，于是只有握手（还挂在 root 的监听套接字上）和 accept 之前就到的第一段数据（relay 一连上就发的 token）进得来：bridge 记了一次认证（所以没有 `did not connect`），之后容器发来的 MCP 请求、ACK 都被丢，会话卡死、断开。
+- 改（第二版）：accept 一直以 root 做（容器那一侧的套接字都属 root），每个连接的子进程在连 App 之前才 `become_app()`（`app_ids` 由 `gateway_relay` 填）；换 uid 会清掉 `PR_SET_PDEATHSIG`，降权后重设。本机测试程序同样过了（`setgroups` 在测试里换成空操作，非 root 调不了）。launcher → `a4cc6107…`，镜像字节仍不变。
+
+### 第二版上机（同一台一加 15，v2rayNG 开着）：通过
+
+- APK **11301701**（1.5.0，launcher `a4cc6107…`，sha256 `fac61261…`）。装上后打开：`system container runs with an older runtime or other binds; restarting it`（launcher 变了，按设计重启一次）→ `forwarding 10.213.0.1:34809 to the app's 127.0.0.1:34809` → relay 只在 unix 和容器自己的 127.0.0.1 上被拒（预期），没有超时、`unreachable`、`did not connect`、`refused`、`bad token`。
+- 连接：网关监听 uid 0；容器 `10.213.0.2` → 网关 ESTABLISHED **uid 0**；转发 → `127.0.0.1:34809` ESTABLISHED uid 10436；没有卡住的 FIN_WAIT1。
+- agent（新对话）调了 `mcp__phone__screen`，App 回答"屏幕 s1 · DSH Go，这是 DSH 自己的界面，不读取也不操作"（前台就是 DSH Go，按设计不读自己），往返通了。
+- 引擎页「重启」：`DSH exited with code 0` → 新端口 `forwarding 10.213.0.1:37373 …`，网关上只剩这一个 LISTEN，旧端口释放。
+- 没测：平板（没 VPN）；`addTcp` 兜底那条路径（这台的 bridge 一开始就有 TCP）。两个测试对话留在 App 里。
