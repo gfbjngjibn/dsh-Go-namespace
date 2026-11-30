@@ -1477,7 +1477,7 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - 验证：`bash -n`/`sh -n` 都过；一加 15 上仓库里的 `cx.sh`、`trace.sh` 直接能用，设备端的两种写法都取到 10436。`systest.sh`、`sigpipe.sh`、`runfail.sh` 没整套跑（前两个要停用户的容器、先解测试镜像）。
 - 中途一次本机命令写坏了（Python heredoc 被 README 片段里的 `EOF` 行截断，后面几行被 bash 执行）：`adb` 不在 PATH 里，没碰到设备，本地也没有留下文件。
 
-## 26. relay 改由 dshns 在网关上转发（2026-11-30，第十五个会话续；第一版上机发现问题，第二版上机通过；用户说"提交吧"，代码提交为 `119d2023b`，没推送）
+## 26. relay 改由 dshns 在网关上转发（2026-11-30，第十五个会话续；第一版上机发现问题，第二版上机通过；用户说"提交吧"，代码提交为 `119d2023b`；用户说"推"，和文档 `d88a91082` 一起推送到 fork）
 
 用户："relay 用 dshns 转发来修，代码写好之后打包，然后就可以停了，我得把手机拿走一段时间，暂时不能真机测"。起因见 §25「relay 连不上的原因」：VPN 覆盖 App 时，Android 给 App 的 uid 加 eBPF `IIF_MATCH`，App 自己在 `10.213.0.1:<端口>` 上的监听收不到从 `dsh-br0` 来的包。
 
