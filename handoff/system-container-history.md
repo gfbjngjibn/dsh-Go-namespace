@@ -1401,3 +1401,75 @@ Kotlin 全量（`cd app/android && ./gradlew :app:testArm64DebugUnitTest`）、D
 - 目录来自 `https://go.dshtui.com/market/workshop.json`（`workshop_dependencies.dart:24`，编译期 `DSH_WORKSHOP_ORIGIN` 可改），带 ETag 拉取、缓存在 `files/workshop/catalog.json`，拒收比缓存旧、或把撤下的条目放回来的目录。手机上那份 104 个条目，生成于 2026-11-30 04:54Z。
 - 代码里的 b23 只有 `AppInfo.authorBilibiliUrl = 'https://b23.tv/9WBns6Y'`（关于页作者链接，测试里断言了；v1.5.0 也是）。目录里 5 个条目带 b23：`source` 字段是小肥鱼、卡拉彼丘米雪儿，简介里是阿米娅、大肥鱼-标准体型、大肥鱼-小体型；都是投稿人填的，客户端对 `source` 只查 https 和主机名。2026-11-30 测试 6 个都 302 能跳，目标带分享追踪参数（大肥鱼那条还带分享人的 `buvid`、`mid`）。
 - 用户让把两件事写成上游 issue，只"把问题指出来"，由用户自己发。
+
+## 25. 合并上游 v1.5.0 之后（2026-11-30，第十五个会话，用户看完结果说"提交并推送吧，文档单独交"，已提交推送）
+
+用户先让"看一眼上游更新，列出冲突点，不真的合并"，看完说"合并吧，设备应该也在线"。`origin/main` = `578b0432b`（v1.5.0 之后 19 个提交）。
+
+### 范围和冲突
+
+- `85fb94a17..578b0432b`：39 个提交（32 个非合并），249 个文件。上游没改写历史（`merge-base` 就是 `85fb94a17`），不用 `-s ours`。主要内容：声音与触感（`feel/`，新 `FeelPlugin`、`VIBRATE` 权限，122 处 `HapticFeedback` 换成 `Feel.*`）、侧栏信息页和 PR/CI 状态、小屋聊天记录、Android 上从本地导入插件包、`TarExtractor` 零页写成空洞、鸿蒙构建。
+- 先用 `git merge-tree --write-tree HEAD origin/main` 试合：0 冲突。再 `git merge --no-commit origin/main`：同样 0 冲突。两边都改过的 9 个文件：`AndroidManifest.xml`（上游 `VIBRATE`、我们 `QuitActivity`）、`DshFlutterEngine.kt`（上游 `FeelPlugin`、我们 `SystemPlugin`，不同行）、`docs/guide/README.md`（上游版本号、我们第 90 页）自动合；6 个生成物按 `dsh-regen` 整份取我们这边，`l10n_merge.py`（82 parts、9159 keys，没有重名的键）、`guide_sync.py`（40 个文件）重新生成后暂存。
+- 合完相对上游的改动和合并前**逐字节相同**（70 个文件，+9109/−30）。
+- git 不报、但会碰到我们的地方：
+  - `TarExtractor`（`c2391eb63`）：文件里 4 KiB 对齐的全零页只 seek 不写，末尾补一个字节保长度。`SystemContainer.kt` 解系统镜像也用它，新解的 rootfs 里会有稀疏文件；内容不变、公开接口不变，已解好的容器不受影响。**真机没测**（要删掉容器重解，没征得同意）。
+  - 声音与触感：我们的代码没有直接调 `HapticFeedback`，系统容器页的开关用上游的 `settings_widgets`，自动走 `Feel`。
+  - 从本地导入插件包（`719be8e45`）：`specFor(direct: directEngineActive)`。系统容器模式 `executionMode` 是 `"system"`，所以用 guest 路径 `/root/.dsh/profiles/web/.dsh-go-imports/import-*/package.tgz`；`/root` 在 `SystemContainer.SHARED` 里，容器里看得到。真机验过（下面）。
+  - 伙伴素材包：`companionRuntimeDigest` 从 v1.5.0 到 `578b0432b` 没变，`~/keys` 里的 `whale-girl.zip` 仍匹配。
+  - `pubspec.lock` 没变；`runtime/` 只改了 `ohos/`，Android 运行时不用重建（`runtime/out` 仍是 11-29 那份，`libdshns.so` 19:59 编的）。
+
+### 本机验证
+
+- Kotlin 全量 **2527** 个、0 失败（`--offline`；上游新增 2 个 `TarExtractorTest`）。
+- `flutter pub get --enforce-lockfile` 后 `flutter analyze`：No issues found。
+- Dart `test/settings/direct_engine_settings_test.dart test/engine test/runtime test/diagnostics test/l10n test/engine_settings`：1020 个全过。
+- `python3 -m unittest discover -s runtime/tests`：137 个过（跳过 1）；`l10n_merge --check`、`guide_sync --check` 过。`node --test runtime/tests/*.test.mjs` 没跑（要 `DSH_PREFIX`，运行时没变）。
+
+### 打包
+
+- APK **11301550（1.5.0）**，sha256 `12ecdd18…0ac4`，337.5 MB，带伙伴素材包（第一次不加 `--no-companion`）、`libtawcroot.so`、`libdshns.so`（APK 里的字节 `b677879f…`，和 11292002 相同，所以不重启容器）、系统镜像、新音效。
+- Gradle 代理：这次环境变量里的 `http(s)_proxy`（`192.168.140.84:7897`）能用，用户说"这次是从环境变量里扣代理出来"。做法：`~/dev/gradle-home/init.d/` 临时放一个初始化脚本，读 `https_proxy`/`http_proxy` 设成 `http(s).proxyHost/Port`（`http.nonProxyHosts=localhost|127.0.0.1`），沙箱外跑 `build-apk.sh -f arm64`，打完连 `init.d` 目录一起删掉；`gradle.properties` 没动。先放的"清掉代理走直连"的脚本跑了一半就停了，换成这个。
+- `unset PUB_HOSTED_URL` 下构建，`pubspec.lock` 没被改。
+
+### 真机（一加 15 PLK110）
+
+- 没先备份：运行时和 `dshns` 都没变，装 APK 不会重启容器（备份会停容器，还要占约 2.5 GB）。
+- 装之前：APK 11292002，引擎 `system`，容器 `running`。`exec-in` 传 APK、两边 sha256 一致、`pm install -r -t`。
+- 装之后：容器的 monitor（`libdshns.so start`）pid 没变，挺过了更新；App 被系统拉起，打开后 `launch method: system`，约 7 秒监听 3080；容器 `running`、0 个失败单元；`VIBRATE` 已授予。引擎页系统容器区块正常（运行中、镜像 `s1 · 20261018_1335`、容器存储已用 660 KB）。
+- 从本地导入插件包：用 `sdk/plugin-kit/skill/template` 改名成 `local-merge-check` 后 `npm pack`，`exec-in` 放进 `Download`（媒体库要 `MEDIA_SCANNER_SCAN_FILE` 才搜得到），插件页「从本地导入」→ 系统选择器搜索选中 → 确认框读出包名和版本 → 安装成功。暂存在 proot rootfs 的 `root/.dsh/profiles/web/.dsh-go-imports/import-*/package.tgz`，容器里同一路径可见；装进容器里的 `/root/.dsh/profiles/web/node_modules`，详情里来源是 `file:/root/.dsh/…`，原生界面正常。卸载成功；上游卸载时不删暂存的那份，手动删了；输入框上的插件按钮要重启引擎才消失（上游行为）。`Download` 里的测试包已删。
+- 引擎页「重启」：退出码 0 → `system` → 7 秒监听。
+- agent 端到端（新对话，留在 App 里）：`uname -m; systemctl is-system-running; head -2 /etc/os-release` → `aarch64`、`running`、Ubuntu 24.04.5。
+- 发版包会弹上游的「点个 Star」提示，没替用户选（它在 `tapx` 前自己关了）。
+- 没测：启动失败回退；「退出 DSH Go（含容器）」。
+
+
+### 提交
+
+- 合并提交 `86328389c`（`Merge upstream origin/main (578b0432b, v1.5.0+) into system-container`），已推送到 fork。测试脚本的 uid 改动、这份记录各自单独提交。
+
+### 删掉容器、用新 `TarExtractor` 重解镜像（用户："重解镜像一起测"）
+
+- 删之前看过：这台的容器几乎是新的（apt 记录只有做镜像时的两条，`/home/ubuntu` 只有默认文件，Docker/Podman 没有数据；对话和工作区在共享的 `/root`，删容器不碰）。
+- 引擎页：停止引擎 →「停止容器」→ 容器停了以后才出现「删除系统容器」→ 确认框 → `system container deleted`，`files/system/` 清空，状态「未安装」。
+- 再点「启动」：`unpacking system container image s1-ubuntu-noble-20261018_1335-9f6b099edbf4` → `unpacked in 7s` → Docker 配置接管、时区 → 容器开机 → `launch method: system`，约 12 秒到「运行中」。
+- 容器里：`running`、0 个失败单元；`dpkg --verify` 核对 264 个包，**0 个不一致**（内容逐字节对）；大于 64 KiB 的文件里 1169 个成了稀疏文件，共 43.4 MiB 没分配（多是 arm64 ELF 里 64 KiB 对齐的零）。
+
+### relay 连不上的原因（用户："我记得平板上的也会超时，但是超时几次之后就会连上"）
+
+- 一加 15 上引擎重启后 10 多分钟仍在超时，`/proc/net/tcp6` 只有 LISTEN，没有 ESTABLISHED；日志里从没成功过（relay 连上时不打日志，所以要看 `tcp6`）。平板的记录（§17、§20、§22）每次都是最后从 `10.213.0.2` 连上。平板这次不在线，"超时几次后连上"没法当场复查。
+- 排查：回包路由正常（`ip route get 10.213.0.2 from 10.213.0.1 uid 10436` 走 `dsh-br0`，我们的 6060 规则在最前面）；INPUT 链及子链里所有 DROP/REJECT 的计数都是 0（读两次比较，没清零，免得影响流量统计）。
+- 根因：手机开着 v2rayNG（`com.v2ray.ang`）的 VPN，App 的 uid 在它的范围里（`ip rule` 里 `uidrange 10385-20110 lookup tun0`）。Android 对这类 uid 在 eBPF 里加 `IIF_MATCH`：只收从 VPN 接口（和 lo）进来的包。`dumpsys connectivity trafficcontroller` 里是 `10436 HAPPY_BOX_MATCH DOZABLE_MATCH IIF_MATCH BACKGROUND_MATCH 36`，接口 36 是 `tun0`。手机 bridge 的监听属于 App 的 uid，容器从 `dsh-br0` 来的 SYN 就被丢了，表现成超时。uid 0、1000 没有这条规则（共 425 个 uid 有）。
+- 推论：平板上 VPN 没开、或 DSH Go 不在它的代理范围时能连；开着且 DSH Go 被代理时也会一直连不上。
+- 修法（用户没定）：v2rayNG 分应用代理里排除 DSH Go（容器的流量走我们的 6070 规则进 `tun0`，不受影响；App 自己界面的联网就不走 VPN 了）；或者改代码，由以 root 跑的 `dshns` monitor 在 `10.213.0.1:<端口>` 上转发到 App 的 `127.0.0.1:<端口>`（lo 不受 `IIF_MATCH` 限制；`dshns` 已有反方向的 3080 转发），或给 bridge 加一个共享进容器的文件 Unix socket（relay 本来就先试 unix）。
+
+### Landlock（用户："平板上怎么没出这个问题，难不成平板上的内核开了这个选项"）
+
+- 一加 15 的内核版本串是 `6.12.23-android16-5-g1fdec1073c8f-ab14367805-4k`（`kleaf@build-host`），但 `/proc/config.gz` 里我们要的容器选项全是 `=y`（`CGROUP_PIDS`、`NF_TABLES`、`IP_SET`、`VXLAN`、`MACVLAN`、`IPVLAN`、`BRIDGE_NETFILTER`、`CHECKPOINT_RESTORE`、`AUTOFS_FS`），原厂 GKI 不会这样：是补过的内核（`Download` 里有当天的 `AnyKernel3_droidspaces-op15r2-full_6.12.23_….zip`）。**前面说它是"原厂内核"是错的**。`CONFIG_SECURITY_LANDLOCK is not set`，`CONFIG_LSM` 里虽然列着 landlock 也没用；`landlock-run --probe` 退出 125。
+- 平板：11-03（还没刷自编内核）在 Google 编的 GKI `6.12.58-android16-6` 上测过 `--probe` 是 "fully enforced"（§6b），所以那版 GKI 配置开着 Landlock；11-07 起的自编内核是在 GKI 配置上加选项（§9），应该保留了。平板没在线，没复查。
+- 所以是内核配置的差别，不是 App 的问题；`SystemCheck` 不检查 Landlock，提示词按"有 Landlock"写。
+
+### 测试脚本的 uid（用户："这个 uid 能不能改成动态获取的"）
+
+- `cx.sh`、`systest.sh`、`runfail.sh`、`sigpipe.sh` 和 README 的解镜像步骤原来写死平板的 10346。改成在设备上读 App 数据目录的属主：`stat -c %u /data/user/0/io.github.ccch1mneyyy.dsh_app`（`cx.sh` 在 heredoc 里读，设备端脚本在开头读）。`trace.sh` 经 `cx.sh`，不用改。
+- 验证：`bash -n`/`sh -n` 都过；一加 15 上仓库里的 `cx.sh`、`trace.sh` 直接能用，设备端的两种写法都取到 10436。`systest.sh`、`sigpipe.sh`、`runfail.sh` 没整套跑（前两个要停用户的容器、先解测试镜像）。
+- 中途一次本机命令写坏了（Python heredoc 被 README 片段里的 `EOF` 行截断，后面几行被 bash 执行）：`adb` 不在 PATH 里，没碰到设备，本地也没有留下文件。
