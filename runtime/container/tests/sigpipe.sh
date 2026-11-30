@@ -3,10 +3,11 @@
 # (dshtest, the image unpacked to files/systest/rootfs as in README.md). The bridge and its rules
 # have one name for every container, so the user's must be stopped first.
 A=/data/user/0/io.github.ccch1mneyyy.dsh_app/files; T=$A/systest
+U=$(stat -c %u ${A%/files})   # the app's uid: the owner of its data directory (differs per device)
 L=${1:-$(ls /data/app/*/io.github.ccch1mneyyy.dsh_app*/lib/arm64/libdshns.so | head -1)}
 [ -d /sys/fs/cgroup/dsh-go/dsh ] && { echo "the user's container runs: stop it first"; exit 1; }
 [ -x $T/rootfs/usr/lib/systemd/systemd ] || { echo "no image in $T/rootfs"; exit 1; }
-ARGS="--name dshtest --state $T/state --rootfs $T/rootfs --uid 10346 --gid 10346 --range 2100000000:1048575"
+ARGS="--name dshtest --state $T/state --rootfs $T/rootfs --uid $U --gid $U --range 2100000000:1048575"
 C=/sys/fs/cgroup/dsh-go/monitor-dshtest/cgroup.procs
 host() { echo "  host: bridge: [$(ip -br link show dsh-br0 2>/dev/null | cut -c1-24)] rules: [$(ip rule | grep -cE '^60[67]0:')] dsh-go: [$(ls /sys/fs/cgroup/dsh-go 2>/dev/null | grep -E '^(dsh|dshtest|monitor)' | tr '\n' ' ')] root: [$(cat /sys/fs/cgroup/cgroup.subtree_control)] mark: [$(ls $T/state/pids.root 2>/dev/null | wc -l)] ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"; }
 echo "== before"; host

@@ -2,7 +2,7 @@
 
 系统容器（`../dshns.c`）没有能在桌面上跑的自动化测试，回归靠平板。这些是第七个会话（2026-11-10）实际用过的脚本，从交接文档里原样挪过来，**不进构建，也不被 `node --test runtime/tests` 或 `build-runtime.sh` 引用**。
 
-写死的东西：`~/android-sdk/platform-tools/adb`、包名 `io.github.ccch1mneyyy.dsh_app`、App uid `10346`、容器名 `dsh`。设备操作的约定（`adb shell su <<'EOF'`、不要用 `adb push`）见仓库根的 `HANDOFF-system-container.md` §2。
+写死的东西：`~/android-sdk/platform-tools/adb`、包名 `io.github.ccch1mneyyy.dsh_app`、容器名 `dsh`。App 的 uid 每台设备不同（平板 10346、一加 15 10436），脚本都在设备上读 App 数据目录的属主（`stat -c %u /data/user/0/io.github.ccch1mneyyy.dsh_app`）。设备操作的约定（`adb shell su <<'EOF'`、不要用 `adb push`）见仓库根的 `HANDOFF-system-container.md` §2。
 
 | 脚本 | 在哪跑 | 做什么 |
 |---|---|---|
@@ -24,11 +24,12 @@
 
 ```sh
 A=/data/user/0/io.github.ccch1mneyyy.dsh_app/files
+U=$(adb shell su -c "stat -c %u ${A%/files}" | tr -d '\r')   # App 的 uid
 adb shell su <<EOF
-mkdir -p $A/systest/rootfs $A/systest/state; chown -R 10346:10346 $A/systest; chmod 700 $A/systest
+mkdir -p $A/systest/rootfs $A/systest/state; chown -R $U:$U $A/systest; chmod 700 $A/systest
 EOF
-printf 'cd %s/systest/rootfs || exit 9\ntar -x\n' $A | adb exec-in "su 10346 -c 'cat > $A/systest/x.sh'"
-unzip -p app-arm64-release.apk assets/runtime/system-arm64-v8a.tar.xz | xz -dc | adb exec-in "su 10346 -c 'sh $A/systest/x.sh'"
+printf 'cd %s/systest/rootfs || exit 9\ntar -x\n' $A | adb exec-in "su $U -c 'cat > $A/systest/x.sh'"
+unzip -p app-arm64-release.apk assets/runtime/system-arm64-v8a.tar.xz | xz -dc | adb exec-in "su $U -c 'sh $A/systest/x.sh'"
 adb shell su -c "chmod 755 $A/systest/rootfs"   # App 解完镜像也会这样做
 ```
 

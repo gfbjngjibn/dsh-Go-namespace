@@ -10,10 +10,11 @@ LEVEL=$($ADB shell su -c "cat /proc/\$(pidof io.github.ccch1mneyyy.dsh_app)/attr
 $ADB exec-in "su -c 'cat > $S/rootfs/tmp/x.sh'" < "$1"
 $ADB shell su <<EOS
 S=$S
-chown 10346:10346 \$S/rootfs/tmp/x.sh && chcon u:object_r:app_data_file:$LEVEL \$S/rootfs/tmp/x.sh
+U=\$(stat -c %u \${S%/files/system})   # the app's uid: the owner of its data directory (differs per device)
+chown \$U:\$U \$S/rootfs/tmp/x.sh && chcon u:object_r:app_data_file:$LEVEL \$S/rootfs/tmp/x.sh
 L=\$(ls /data/app/*/io.github.ccch1mneyyy.dsh_app*/lib/arm64/libdshns.so | head -1)
 F=/data/local/tmp/cx.fifo; rm -f \$F; mkfifo \$F; sleep $T > \$F & H=\$!
-su 10346 -c "su -W --ksu-no-new-privs -c '\$L exec --name dsh --state \$S/state --level $LEVEL -- /bin/bash /tmp/x.sh'" < \$F 2>&1
+su \$U -c "su -W --ksu-no-new-privs -c '\$L exec --name dsh --state \$S/state --level $LEVEL -- /bin/bash /tmp/x.sh'" < \$F 2>&1
 echo "exit=\$?"
 kill \$H; rm -f \$F
 EOS
