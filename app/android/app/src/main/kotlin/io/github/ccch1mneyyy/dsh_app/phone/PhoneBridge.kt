@@ -92,7 +92,6 @@ class PhoneBridge(
         local?.let { s -> thread(name = "dsh-phone-accept", isDaemon = true) { acceptLocal(s, token) } }
         tcp?.let { s -> thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, token) } }
         log("[dsh-app] phone bridge listening" + (name?.let { " on @$it" } ?: "") + (port?.let { " and 127.0.0.1:$it" } ?: ""))
-        port?.let { openGateway(it, token) }
         return ep
     }
 
@@ -162,10 +161,12 @@ class PhoneBridge(
     }
 
     /**
-     * Our fork's system container: the TCP fallback also listens on the container's bridge
-     * gateway while the container is up (it comes up before the bridge), for the container's
-     * subnet only. Abstract unix sockets are scoped to a network namespace, so the guest relay in
-     * the container cannot reach the app's abstract socket and joins over the bridge instead.
+     * Our fork's system container: abstract unix sockets are scoped to a network namespace, so
+     * the guest relay in the container joins over the bridge gateway instead. A launch whose
+     * bridge has TCP from the start leaves the gateway to `dshns exec --gateway` (as root, which
+     * a VPN covering the app does not cut off; SystemContainer.execCommand). This one is for the
+     * fallback [addTcp] adds to a running launch, while the container is up, for the
+     * container's subnet only.
      */
     private fun openGateway(port: Int, token: String) {
         val s = ContainerGateway.bind(port) ?: return

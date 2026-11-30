@@ -6,6 +6,8 @@ import android.os.SystemClock
 import android.system.Os
 import io.github.ccch1mneyyy.dsh_app.R
 import io.github.ccch1mneyyy.dsh_app.i18n.AppStrings
+import io.github.ccch1mneyyy.dsh_app.phone.Json
+import io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -250,13 +252,25 @@ object SystemContainer {
      * `dshns exec` of a proot argv's guest command, run as the container's root at its cwd.
      * [forwardPort] relays the host's 127.0.0.1:<port> to the same port inside the container;
      * the engine keeps binding 127.0.0.1 (dsh web refuses a wildcard address), so the app keeps
-     * its loopback origin (a secure context).
+     * its loopback origin (a secure context). [gatewayPort] offers the phone bridge's
+     * 127.0.0.1:<port> on the bridge gateway, where the container's phone relay looks for it:
+     * dshns listens there as root, because a VPN covering the app makes Android drop whatever
+     * reaches the app's own sockets from the bridge (dshns.c, gateway_relay).
      */
-    fun execCommand(layout: Layout, prootArgv: List<String>, forwardPort: Int? = null): List<String> {
+    fun execCommand(layout: Layout, prootArgv: List<String>, forwardPort: Int? = null, gatewayPort: Int? = null): List<String> {
         val guest = guest(prootArgv)
         val forward = if (forwardPort != null) listOf("--forward", "$forwardPort") else emptyList()
-        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + forward + listOf("--") + guest.argv)
+        val gateway = if (gatewayPort != null) listOf("--gateway", "$gatewayPort") else emptyList()
+        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + forward + gateway + listOf("--") + guest.argv)
     }
+
+    /**
+     * The phone bridge's loopback port for this launch, from the bridge.json PhoneControl
+     * wrote just before it (null: no bridge.json, as in safe mode, or a bridge without TCP).
+     */
+    fun bridgePort(prootRootfs: File): Int? = runCatching {
+        (Json.parse(PhoneGuest.guestFile(prootRootfs, PhoneGuest.CONFIG).readText()) as? Map<*, *>)?.get("tcpPort") as? Number
+    }.getOrNull()?.toInt()?.takeIf { it in 1..65535 }
 
     /**
      * Starts the container unless it runs (blocking, seconds). One started with other binds,

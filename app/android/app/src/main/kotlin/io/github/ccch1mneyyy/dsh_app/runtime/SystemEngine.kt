@@ -110,7 +110,7 @@ internal class SystemEngine(
      * the engine to run in the system container, brings the container up (unpacking its image on
      * first use) before the launch is published: `process` stays null meanwhile, so a stop then
      * is finished by the stop's own queued task, and the publish refuses a stopped launch. It
-     * also comes before the phone bridge, which then finds the container's gateway to bind.
+     * also comes before the phone bridge, whose port `dshns exec` then offers on the container's gateway.
      * Returns this launch's choice, or null when the container did not come up: the next launch
      * method has taken over then (unless a stop came in), and the caller has nothing to publish.
      */

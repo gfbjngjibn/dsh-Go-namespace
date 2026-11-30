@@ -177,6 +177,30 @@ class SystemContainerTest {
             "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--") + guest, shellWords(command[4]))
     }
 
+    @Test fun execWithAGatewayOffersThePhoneBridgeToTheContainer() {
+        val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
+        val command = SystemContainer.execCommand(layout, proot, 3080, 41157)
+        assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
+            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--gateway", "41157", "--") + guest, shellWords(command[4]))
+    }
+
+    @Test fun theBridgePortIsThisLaunchsBridgeJson() {
+        val root = java.nio.file.Files.createTempDirectory("rootfs").toFile()
+        try {
+            assertNull("no bridge.json (safe mode)", SystemContainer.bridgePort(root))
+            val config = io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.guestFile(root, io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.CONFIG)
+            config.parentFile!!.mkdirs()
+            fun write(port: Int?) = config.writeText(io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.config(
+                io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.Endpoint("dsh-app.phone.0123456789abcdef", port, "t".repeat(64))))
+            write(41157)
+            assertEquals(41157, SystemContainer.bridgePort(root))
+            write(null)
+            assertNull("a bridge on its abstract socket alone", SystemContainer.bridgePort(root))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun startWithoutGroupsOrStorageLeavesThemOut() {
         val args = SystemContainer.startArgs(layout, prootRootfs, emptyList(), 10346, 10346, emptyList())
         assertFalse(args.contains("--groups"))

@@ -209,8 +209,9 @@ class DshProcess(
             env.putAll(plan.environment)
         } else if (system) {
             // dsh web refuses a wildcard bind address, so it keeps binding 127.0.0.1 inside the
-            // container netns; dshns exec --forward relays the app's 127.0.0.1:<port> to it.
-            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv, port))
+            // container netns; dshns exec --forward relays the app's 127.0.0.1:<port> to it,
+            // and --gateway offers the phone bridge to the container.
+            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv, port, SystemContainer.bridgePort(rootfs)))
             env.clear()
             env["PATH"] = "/system/bin:/system/xbin"
         }
