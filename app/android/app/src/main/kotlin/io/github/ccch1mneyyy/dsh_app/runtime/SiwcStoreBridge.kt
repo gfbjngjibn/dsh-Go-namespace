@@ -28,7 +28,7 @@ import kotlin.concurrent.thread
 /** One request per connection, same UID only, with no TCP fallback. See siwc/store.mjs. */
 internal class SiwcStoreBridge private constructor(
     private val directory: File,
-    private val address: String,
+    val address: String,
     private val secret: ByteArray,
 ) : AutoCloseable {
     private val server = LocalServerSocket(address)

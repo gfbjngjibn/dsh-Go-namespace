@@ -16,10 +16,12 @@ const SAVE_UNCONFIRMED = Symbol('save confirmation lost')
 // environment of later children. This does not isolate untrusted same-UID
 // code (which may inspect /proc) or code running in the same Node engine.
 const launchEndpoint = (() => {
+  const browser = process.env.DSH_APP_SIWC_BROWSER_SOCKET
+  delete process.env.DSH_APP_SIWC_BROWSER_SOCKET
   const value = process.env.DSH_APP_SIWC_SOCKET_SECRET
   delete process.env.DSH_APP_SIWC_SOCKET_SECRET
   const match = ENDPOINT.exec(value ?? '')
-  return match && { address: match[1], secret: Buffer.from(match[2], 'hex') }
+  return match && { address: match[1], secret: Buffer.from(match[2], 'hex'), browser: browser === match[1] + '.browser' ? browser : undefined }
 })()
 
 function storeError() {
@@ -105,6 +107,7 @@ export async function openSiwcStore() {
     return null
   }
   return {
+    callbackBroker: launchEndpoint.browser,
     getHostId: async () => 'urn:uuid:' + hostId,
     store: {
       async load() {

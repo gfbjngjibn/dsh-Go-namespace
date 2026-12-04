@@ -3,6 +3,8 @@
 
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { createServer } from 'node:http'
+import { mkdtempSync, rmdirSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const ISSUER = 'https://auth.openai.com'
@@ -78,16 +80,38 @@ function reply(res, status, text) {
   res.end(text)
 }
 
-async function browserCode({ hostId, selected, state, nonce, verifier, notify, signal, reconsent }) {
+// A system-container attempt owns this control connection until its callback
+// finishes. dshns pins our private Unix socket and returns the host loopback
+// port in network byte order. No callback URL or OAuth secret travels here.
+function browserPort(socket, suffix, failed) {
+  return new Promise((resolve, reject) => {
+    const unavailable = () => {
+      const cause = error('callback_unavailable', 'The local OpenAI callback listener failed.')
+      reject(cause)
+      failed(cause)
+    }
+    socket.once('error', unavailable)
+    socket.once('close', unavailable)
+    socket.once('connect', () => socket.write(suffix))
+    socket.on('readable', () => {
+      const bytes = socket.read(2)
+      if (bytes === null) return
+      if (bytes.length !== 2 || bytes.readUInt16BE() === 0) unavailable()
+      else resolve(bytes.readUInt16BE())
+    })
+  })
+}
+
+async function browserCode({ hostId, selected, state, nonce, verifier, notify, signal, reconsent, callbackBroker }) {
   const deadline = AbortSignal.timeout(5 * 60_000)
   const attempt = AbortSignal.any([signal, deadline])
   const failure = () => signal.aborted ? cancelled() : timeout()
   const { promise: callback, resolve: received, reject: failed } = Promise.withResolvers()
   // The listener can fail before the browser has been notified.
   callback.catch(() => {})
-  let redirect, consumed = false
+  let redirect, directory, control, consumed = false
   const server = createServer((req, res) => {
-    if (req.method !== 'GET' || req.socket.remoteAddress !== LOOPBACK || req.headers.host !== redirect?.host ||
+    if (req.method !== 'GET' || req.socket.remoteAddress !== (callbackBroker ? undefined : LOOPBACK) || req.headers.host !== redirect?.host ||
         req.url?.split('?', 1)[0] !== CALLBACK || req.url.includes('#')) {
       reply(res, 404, 'Not found.')
       return
@@ -124,17 +148,28 @@ async function browserCode({ hostId, selected, state, nonce, verifier, notify, s
   server.setTimeout(10_000, (socket) => socket.destroy())
   try {
     checkSignal(attempt, failure)
+    if (callbackBroker) {
+      try { directory = mkdtempSync('/tmp/dsh-siwc-') } catch {
+        throw error('callback_unavailable', 'The local OpenAI callback listener failed.')
+      }
+    }
     await waitFor(new Promise((resolve, reject) => {
       server.on('error', () => {
         const cause = error('callback_unavailable', 'The local OpenAI callback listener failed.')
         reject(cause)
         failed(cause)
       })
-      server.listen({ host: LOOPBACK, port: 0, signal: attempt }, () => {
-        redirect = new URL('http://' + LOOPBACK + ':' + server.address().port + CALLBACK)
-        resolve()
-      })
+      const endpoint = directory ? { path: directory + '/http' } : { host: LOOPBACK, port: 0 }
+      server.listen({ ...endpoint, signal: attempt }, resolve)
     }), attempt, failure)
+    let port
+    if (directory) {
+      control = createConnection({ path: '\0' + callbackBroker })
+      port = await waitFor(browserPort(control, directory.slice(-6), failed), attempt, failure)
+    } else {
+      port = server.address().port
+    }
+    redirect = new URL('http://' + LOOPBACK + ':' + port + CALLBACK)
     checkSignal(attempt, failure)
     const url = new URL(AUTHORIZE)
     url.search = new URLSearchParams({
@@ -159,7 +194,9 @@ async function browserCode({ hostId, selected, state, nonce, verifier, notify, s
     })()
     return (await waitFor(Promise.all([callback, notified]), attempt, failure))[0]
   } finally {
+    control?.destroy()
     server.close()
+    if (directory) rmdirSync(directory)
   }
 }
 
@@ -192,7 +229,7 @@ const accountStatus = (grant, registration) => grant
   ? { signedIn: true, planEnabled: hasPlanPermission(grant.scopes), account: { subject: grant.subject, email: grant.email } }
   : { signedIn: false, planEnabled: false, ...(registration && { reconnectAvailable: true }) }
 
-export function createSiwcOAuth({ fetch = globalThis.fetch, store, getHostId, onGrantLost = () => {} }) {
+export function createSiwcOAuth({ fetch = globalThis.fetch, store, getHostId, callbackBroker, onGrantLost = () => {} }) {
   let grant, registration, loading, pendingSave = false, pendingPlanLoss = false
   let tail = Promise.resolve(), signInController, tokenFlight, signingOut, epoch = 0
   let pendingSignOut, jwks, jwksExpiresAt = 0
@@ -329,7 +366,7 @@ export function createSiwcOAuth({ fetch = globalThis.fetch, store, getHostId, on
     for (let attempt = 0; ; attempt++) {
       const state = randomValue(), nonce = randomValue(), verifier = randomValue()
       const { code, clientId, redirectUri } = await browserCode({
-        hostId, selected, state, nonce, verifier, notify, signal, reconsent,
+        hostId, selected, state, nonce, verifier, notify, signal, reconsent, callbackBroker,
       }).catch((cause) => {
         // Only a later user-initiated retry for the verified binding asks again.
         if (reconnecting && cause.code === 'siwc_access_denied') consentRetry = true

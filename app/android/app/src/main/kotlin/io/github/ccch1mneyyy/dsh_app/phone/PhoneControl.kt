@@ -448,7 +448,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      * Before a normal DSH launch, mounts the bridge even with control off: diagnostics is independent.
      * Other tools still require the control switch. Safe mode mounts no phone tools.
      */
-    fun prepareLaunch(rootfs: File, safe: Boolean, log: (String) -> Unit): Boolean {
+    fun prepareLaunch(rootfs: File, safe: Boolean, unixOnly: Boolean, log: (String) -> Unit): PhoneGuest.Endpoint? {
         logger = log
         tasks.invalidateOwners()
         retireSkills()
@@ -459,21 +459,21 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             PhoneGuest.clearConfig(rootfs)
             if (isEnabled()) log("[dsh-app] phone control stays off in safe mode")
             emitStatus()
-            return false
+            return null
         }
         return try {
             PhoneGuest.writeFiles(rootfs, app.assets.open("phone/skills.mjs").bufferedReader().use { it.readText() })
             tasks.clearStop()
-            val ep = bridge.start(withTcp = prefs.getBoolean(K_TCP_FALLBACK, false))
+            val ep = bridge.start(withTcp = prefs.getBoolean(K_TCP_FALLBACK, false), unixOnly = unixOnly)
             PhoneGuest.writeConfig(rootfs, ep)
             refreshScreenOff()
             emitStatus()
-            true
+            ep
         } catch (e: Exception) {
             log("[dsh-app] phone control: setup failed (${e.message}); starting without phone tools")
             retireSkills()
             stopBridge()
-            false
+            null
         }
     }
 
@@ -499,6 +499,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     private fun checkReached() {
         if (!bridge.listening || bridge.authenticatedConnections > 0) return
         val ep = bridge.endpoint ?: return
+        if (ep.unixOnly) {
+            logger("[dsh-app] phone control: DSH did not connect to the system container Unix socket")
+            return
+        }
         if (ep.tcpPort != null) {
             logger("[dsh-app] phone control: DSH did not connect to the phone bridge (unix socket nor loopback)")
             return

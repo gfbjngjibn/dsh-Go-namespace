@@ -177,28 +177,20 @@ class SystemContainerTest {
             "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--") + guest, shellWords(command[4]))
     }
 
-    @Test fun execWithAGatewayOffersThePhoneBridgeToTheContainer() {
+    @Test fun execOffersThisLaunchsPhoneSocketToTheContainer() {
         val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
-        val command = SystemContainer.execCommand(layout, proot, 3080, 41157)
+        val name = "dsh-app.phone.0123456789abcdef"
+        val command = SystemContainer.execCommand(layout, proot, 3080, name)
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--gateway", "41157", "--") + guest, shellWords(command[4]))
+            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--phone-socket", name, "--") + guest, shellWords(command[4]))
     }
 
-    @Test fun theBridgePortIsThisLaunchsBridgeJson() {
-        val root = java.nio.file.Files.createTempDirectory("rootfs").toFile()
-        try {
-            assertNull("no bridge.json (safe mode)", SystemContainer.bridgePort(root))
-            val config = io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.guestFile(root, io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.CONFIG)
-            config.parentFile!!.mkdirs()
-            fun write(port: Int?) = config.writeText(io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.config(
-                io.github.ccch1mneyyy.dsh_app.phone.PhoneGuest.Endpoint("dsh-app.phone.0123456789abcdef", port, "t".repeat(64))))
-            write(41157)
-            assertEquals(41157, SystemContainer.bridgePort(root))
-            write(null)
-            assertNull("a bridge on its abstract socket alone", SystemContainer.bridgePort(root))
-        } finally {
-            root.deleteRecursively()
-        }
+    @Test fun siwcRelayCanStartIndependentlyOfThePhoneBridge() {
+        val name = "dsh-app.siwc.983a2a22-265a-4a73-923a-c0b76bb15273"
+        val command = SystemContainer.execCommand(layout, listOf("--cwd=/root") + guest, siwcSocket = name)
+        val args = shellWords(command[4])
+        assertEquals(listOf("--siwc-socket", name, "--") + guest, args.dropWhile { it != "--siwc-socket" })
+        assertFalse("--phone-socket" in args)
     }
 
     @Test fun startWithoutGroupsOrStorageLeavesThemOut() {

@@ -3,6 +3,9 @@
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { request } from 'node:http'
+import { createServer } from 'node:net'
+import { existsSync, statSync } from 'node:fs'
+import { once } from 'node:events'
 import { test } from 'node:test'
 
 import { createSiwcOAuth } from '../../assets/engine/auth/siwc/oauth.mjs'
@@ -50,7 +53,7 @@ const rotation = (fields = {}) => Response.json({
   access_token: 'rotated-access', refresh_token: 'rotated-refresh', token_type: 'Bearer', expires_in: 3600, ...fields,
 })
 
-function fixture({ exchange, revoke = () => new Response(null), keys = () => Response.json({ keys: [jwk] }), initial = null, discovery, save, onLoad, onClear, onGrantLost } = {}) {
+function fixture({ exchange, revoke = () => new Response(null), keys = () => Response.json({ keys: [jwk] }), initial = null, discovery, save, onLoad, onClear, onGrantLost, callbackBroker } = {}) {
   let record = initial
   const saves = [], calls = []
   const store = {
@@ -82,7 +85,7 @@ function fixture({ exchange, revoke = () => new Response(null), keys = () => Res
     assert.equal(url, TOKEN)
     return exchange(form)
   }
-  const open = () => createSiwcOAuth({ fetch, store, getHostId: async () => HOST, onGrantLost })
+  const open = () => createSiwcOAuth({ fetch, store, getHostId: async () => HOST, onGrantLost, callbackBroker })
   return { oauth: open(), open, calls, saves, record: () => record }
 }
 
@@ -165,6 +168,43 @@ test('dynamic signup sends exact callback/PKCE and rejects unrelated callbacks',
   assert.equal(await f.oauth.token(), 'mock-access')
   assert.deepEqual(f.record().scopes, SCOPE.split(' '))
   assert.deepEqual(f.calls.map(({ url }) => url), [TOKEN, JWKS])
+})
+
+test('container callback uses the advertised browser port and cleans up the private Unix listener', {
+  skip: process.platform !== 'linux' && process.platform !== 'android',
+}, async () => {
+  const name = 'dsh-siwc-test-' + process.pid
+  let directory, nonce
+  const broker = createServer(socket => {
+    socket.on('readable', () => {
+      const suffix = socket.read(6)
+      if (!suffix) return
+      directory = '/tmp/dsh-siwc-' + suffix
+      assert.equal(statSync(directory).mode & 0o777, 0o700)
+      socket.write(Buffer.from([0x12]))
+      setImmediate(() => socket.write(Buffer.from([0x34])))
+    })
+  })
+  broker.listen('\0' + name)
+  await once(broker, 'listening')
+  try {
+    const f = fixture({ callbackBroker: name, exchange(form) {
+      assert.equal(form.redirect_uri, 'http://127.0.0.1:4660/auth/callback')
+      return Response.json(tokens(nonce))
+    } })
+    assert.deepEqual(await f.oauth.signIn({ notify: async address => {
+      const auth = new URL(address)
+      nonce = auth.searchParams.get('nonce')
+      const url = callbackOf(auth, { client_id: CLIENT })
+      assert.equal(url.host, '127.0.0.1:4660')
+      const socketPath = directory + '/http'
+      assert.equal((await hit(url, { socketPath, headers: { host: 'wrong.invalid' } })).status, 404)
+      assert.equal((await hit(url, { socketPath })).status, 200)
+    } }), IN)
+    assert.equal(existsSync(directory), false)
+  } finally {
+    await new Promise(resolve => broker.close(resolve))
+  }
 })
 
 test('validated existing client can be reused; swapped client and subject never overwrite it', async () => {

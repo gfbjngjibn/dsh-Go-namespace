@@ -610,7 +610,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 PhoneStorage.syncShortcut(installer.rootfs, storage)
                 val system = systemEngine.beforeLaunch(safe, storage) { stopGen < gen && gen == runGen } ?: return@execute
                 // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
-                val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
+                val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe, unixOnly = SystemExec.wanted(system, safe)) { log(it, "system") }
                 val searchOverlay = !safe && SessionSearchGuest.writeFiles(installer.rootfs)
                 if (!safe && !searchOverlay) {
                     log("[dsh-app] message search overlay not written; searching matches titles only", "system")
@@ -647,7 +647,11 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     try { SiwcStoreBridge.start(app) } catch (_: Exception) { null }
                 } else null
                 siwcStore = launchStore
-                if (launchStore != null) env[SiwcStoreBridge.ENV] = launchStore.endpoint
+                env.remove("DSH_APP_SIWC_BROWSER_SOCKET")
+                if (launchStore != null) {
+                    env[SiwcStoreBridge.ENV] = launchStore.endpoint
+                    if (SystemExec.wanted(system, safe)) env["DSH_APP_SIWC_BROWSER_SOCKET"] = launchStore.address + ".browser"
+                }
                 else if (authOverlay) log("[dsh-app] OpenAI SIWC secure storage not mounted", "system")
                 // startProcess advances runGen under this same monitor. Publish only while
                 // this queued launch still owns that generation; once published, its non-null
@@ -689,14 +693,14 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 val tawc = tawcEngine()
                 p.systemLaunch = system
                 p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
-                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
+                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed, siwcSocket = launchStore?.address) { actualDirect ->
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(
-                        installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
+                        installer.rootfs, storage, phone != null && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
                         nativeLocale = if (AppStrings.isEnglish(app)) "en" else "zh-CN", systemEngine = p.system,
                     )
                 }
-                if (phone) PhoneControl.get(app).launched(p.phoneMounted)
+                if (phone != null) PhoneControl.get(app).launched(p.phoneMounted)
             } catch (e: Throwable) {
                 siwcStore?.close()
                 // Keep ownership while the old UID sweep runs, including a

@@ -45,12 +45,12 @@ class PhoneBridge(
     private val skillWork: (McpServer.Dispatch.Skills) -> (() -> String) = { request ->
         { McpServer.error(request.id, McpServer.METHOD_NOT_FOUND, "Skill service unavailable") }
     },
+    private val bindLocal: (String) -> LocalServerSocket = ::LocalServerSocket,
 ) {
     class EndWork(val reply: String, val finish: () -> Unit)
     @Volatile private var running = false
     private var local: LocalServerSocket? = null
     private var tcp: ServerSocket? = null
-    private var tcpBridge: ServerSocket? = null
     private val open = Collections.synchronizedSet(HashSet<Closeable>())
     private val calls = Executors.newCachedThreadPool { r -> Thread(r, "dsh-phone-call").apply { isDaemon = true } }
     private val slots = Semaphore(MAX_CONNECTIONS)
@@ -63,9 +63,9 @@ class PhoneBridge(
     /** Connections that passed uid + token since [start] (DSH's probe plus the serving relay). */
     val authenticatedConnections: Int get() = authed.get()
 
-    /** Binds a fresh abstract socket (and TCP when [withTcp]); returns what the relay needs. */
+    /** The system container authenticates Unix peers and therefore always requires the abstract listener. */
     @Synchronized
-    fun start(withTcp: Boolean): PhoneGuest.Endpoint {
+    fun start(withTcp: Boolean, unixOnly: Boolean): PhoneGuest.Endpoint {
         stop()
         val token = hex(32)
         var name: String? = null
@@ -73,21 +73,22 @@ class PhoneBridge(
         for (attempt in 0 until 3) {
             val candidate = "dsh-app.phone." + hex(8)
             try {
-                local = LocalServerSocket(candidate)
+                local = bindLocal(candidate)
                 name = candidate
                 break
             } catch (e: Exception) {
                 lastError = e
             }
         }
+        if (unixOnly && name == null) throw java.io.IOException("cannot open the phone bridge Unix socket", lastError)
         if (name == null) log("[dsh-app] phone bridge: abstract socket failed (${lastError?.message}); TCP only")
         var port: Int? = null
-        if (withTcp || name == null) {
+        if (!unixOnly && (withTcp || name == null)) {
             tcp = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).also { port = it.localPort }
         }
         running = true
         authed.set(0)
-        val ep = PhoneGuest.Endpoint(name, port, token)
+        val ep = PhoneGuest.Endpoint(name, port, token, unixOnly)
         endpoint = ep
         local?.let { s -> thread(name = "dsh-phone-accept", isDaemon = true) { acceptLocal(s, token) } }
         tcp?.let { s -> thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, token) } }
@@ -99,7 +100,7 @@ class PhoneBridge(
     @Synchronized
     fun addTcp(): PhoneGuest.Endpoint? {
         val ep = endpoint ?: return null
-        if (!running) return null
+        if (!running || ep.unixOnly) return null
         if (ep.tcpPort != null) return ep
         val s = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         tcp = s
@@ -107,7 +108,6 @@ class PhoneBridge(
         endpoint = next
         thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, ep.token) }
         log("[dsh-app] phone bridge: added loopback fallback on 127.0.0.1:${s.localPort}")
-        openGateway(s.localPort, ep.token)
         return next
     }
 
@@ -124,8 +124,6 @@ class PhoneBridge(
         local = null
         tcp?.let { runCatching { it.close() } }
         tcp = null
-        tcpBridge?.let { runCatching { it.close() } }
-        tcpBridge = null
         synchronized(open) {
             open.forEach { runCatching { it.close() } }
             open.clear()
@@ -160,23 +158,7 @@ class PhoneBridge(
         }
     }
 
-    /**
-     * Our fork's system container: abstract unix sockets are scoped to a network namespace, so
-     * the guest relay in the container joins over the bridge gateway instead. A launch whose
-     * bridge has TCP from the start leaves the gateway to `dshns exec --gateway` (as root, which
-     * a VPN covering the app does not cut off; SystemContainer.execCommand). This one is for the
-     * fallback [addTcp] adds to a running launch, while the container is up, for the
-     * container's subnet only.
-     */
-    private fun openGateway(port: Int, token: String) {
-        val s = ContainerGateway.bind(port) ?: return
-        tcpBridge = s
-        thread(name = "dsh-phone-accept-tcp-bridge", isDaemon = true) { acceptTcp(s, token, containerOnly = true) }
-        log("[dsh-app] phone bridge: also on ${ContainerGateway.HOST}:$port for the system container")
-    }
-
-    /** [containerOnly]: the container gateway's socket ([openGateway]). */
-    private fun acceptTcp(s: ServerSocket, token: String, containerOnly: Boolean = false) {
+    private fun acceptTcp(s: ServerSocket, token: String) {
         while (current(token)) {
             val sock: Socket = try {
                 s.accept()
@@ -187,11 +169,6 @@ class PhoneBridge(
             if (!current(token)) {
                 runCatching { sock.close() }
                 return
-            }
-            if (containerOnly && !ContainerGateway.fromContainer(sock.inetAddress)) {
-                log("[dsh-app] phone bridge: refused a connection from ${sock.inetAddress.hostAddress} (not the system container)")
-                runCatching { sock.close() }
-                continue
             }
             val uid = loopbackPeerUid(sock.port, s.localPort)
             if (uid != null && uid != Process.myUid()) {

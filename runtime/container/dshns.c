@@ -3,7 +3,7 @@
 //
 //   dshns start  --name N --state DIR --rootfs DIR --uid U --gid G [--groups G1,G2...] --range BASE:COUNT
 //                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--net] [--level LEVEL]
-//   dshns exec   --name N --state DIR [--cwd DIR] [--forward PORT] [--gateway PORT] [--level LEVEL] -- ARGV...
+//   dshns exec   --name N --state DIR [--cwd DIR] [--forward PORT] [--phone-socket NAME] [--siwc-socket NAME] [--level LEVEL] -- ARGV...
 //   dshns stop   --name N --state DIR [--timeout SECONDS]
 //   dshns status --name N --state DIR
 //   dshns run    (start's options) -- ARGV
@@ -60,6 +60,7 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -111,7 +112,8 @@ static struct {
   int nbinds, timeout;
   int net;             // create a network namespace and wire the host side
   int forward;         // `exec`: host loopback port to forward into the netns
-  int gateway;         // `exec`: the app's loopback port to offer on the bridge gateway
+  const char *phone_socket;  // per-launch abstract name, shared by the two network namespaces
+  const char *siwc_socket;
   const char *level;   // the app's SELinux level, for the programs the container runs
   char **argv;
 } opt = {.cwd = "/", .timeout = 60};
@@ -1295,8 +1297,7 @@ static void net_base_rules(const struct family *f, int lan) {
     ipt_ensure(new_chk, new_add);
     ipt_remove(open_chk, open_del);
   }
-  // The gateway address is the container's way to the app (the phone bridge
-  // listens there): nothing else may reach it, whatever the LAN setting.
+  // Only the container may reach its gateway address, whatever the LAN setting.
   char *gw_chk[] = {ipt, "-w", "-C", "INPUT", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
   char *gw_add[] = {ipt, "-w", "-I", "INPUT", "1", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
   ipt_ensure(gw_chk, gw_add);
@@ -1380,8 +1381,7 @@ static void relay_all(int fd, const char *buf, size_t len) {
 static void relay_stream(int a, int b) {
   char buf[65536];
   struct pollfd fds[2] = {{.fd = a, .events = POLLIN}, {.fd = b, .events = POLLIN}};
-  int open[2] = {1, 1};
-  while (open[0] || open[1]) {
+  while (fds[0].fd >= 0 || fds[1].fd >= 0) {
     if (poll(fds, 2, -1) < 0) {
       if (errno == EINTR)
         continue;
@@ -1390,7 +1390,7 @@ static void relay_stream(int a, int b) {
     for (int i = 0; i < 2; i++) {
       if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
         continue;
-      int from = fds[i].fd, to = fds[1 - i].fd;
+      int from = fds[i].fd, to = i == 0 ? b : a;
       ssize_t n = read(from, buf, sizeof(buf));
       if (n > 0) {
         relay_all(to, buf, (size_t)n);
@@ -1399,52 +1399,74 @@ static void relay_stream(int a, int b) {
       if (n < 0 && errno == EINTR)
         continue;
       shutdown(to, SHUT_WR);
-      fds[i].events = 0;
-      fds[i].revents = 0;
-      open[i] = 0;
+      fds[i].fd = -1;  // stop polling this read side, even when POLLHUP is level-triggered
     }
   }
 }
 
-// The app's ids, for the gateway relay's connections to it (gateway_relay).
-static struct {
-  unsigned uid, gid;
-  gid_t groups[32];
-  int ngroups;
-} app_ids;
-
-static int become_app(void) {
-  if (setgroups(app_ids.ngroups, app_ids.groups) < 0 || setresgid(app_ids.gid, app_ids.gid, app_ids.gid) < 0 ||
-      setresuid(app_ids.uid, app_ids.uid, app_ids.uid) < 0)
-    return -1;
-  return 0;
+// Only the app creates these endpoint names. Keep the privileged launch option
+// scoped to the phone service, even if more services later share the transport.
+static int phone_name_ok(const char *name) {
+  const char prefix[] = "dsh-app.phone.";
+  size_t n = sizeof(prefix) - 1;
+  return strncmp(name, prefix, n) == 0 && strlen(name + n) == 16 &&
+         strspn(name + n, "0123456789abcdef") == 16;
 }
 
-// NETNS_FD -1: the host's own loopback, as the app (the gateway relay, see
-// gateway_relay). CLIENT was accepted before, as root, and stays root's.
-static void relay_one(int client, int netns_fd, int port) {
+static int siwc_name_ok(const char *name) {
+  const char prefix[] = "dsh-app.siwc.";
+  if (strncmp(name, prefix, sizeof(prefix) - 1) != 0)
+    return 0;
+  const char *uuid = name + sizeof(prefix) - 1;
+  if (strlen(uuid) != 36 || uuid[14] != '4' || !strchr("89ab", uuid[19]))
+    return 0;
+  for (int i = 0; i < 36; i++) {
+    int dash = i == 8 || i == 13 || i == 18 || i == 23;
+    if (dash ? uuid[i] != '-' : !strchr("0123456789abcdef", uuid[i]))
+      return 0;
+  }
+  return 1;
+}
+
+static socklen_t unix_address(struct sockaddr_un *addr, const char *name, int abstract) {
+  size_t n = strlen(name);
+  addr->sun_family = AF_UNIX;
+  memcpy(addr->sun_path + abstract, name, n);
+  return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+
+static int same_uid_peer(int fd) {
+  struct ucred peer;
+  socklen_t size = sizeof(peer);
+  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && size == sizeof(peer) && peer.uid == getuid();
+}
+
+// Already running as the app in the host netns. Check the listening peer before
+// copying the guest's hello: another UID might bind the name after an app exit.
+static int connect_unix(const char *name, int abstract) {
+  struct sockaddr_un addr = {0};
+  socklen_t len = unix_address(&addr, name, abstract);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd >= 0 && (connect(fd, (struct sockaddr *)&addr, len) < 0 || !same_uid_peer(fd))) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static int connect_engine(int netns_fd, int port) {
   struct sockaddr_in addr = {
       .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-  if (netns_fd >= 0 && setns(netns_fd, CLONE_NEWNET) < 0) {
+  if (setns(netns_fd, CLONE_NEWNET) < 0) {
     say("[net] relay: enter the container netns: %s", strerror(errno));
-    return;
+    return -1;
   }
-  if (netns_fd < 0) {
-    if (become_app() < 0) {
-      say("[net] phone bridge: become uid %u: %s", app_ids.uid, strerror(errno));
-      return;
-    }
-    prctl(PR_SET_PDEATHSIG, SIGTERM);  // a new uid cleared it
+  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    close(fd);
+    return -1;
   }
-  int engine = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (engine < 0)
-    return;
-  if (connect(engine, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(engine);
-    return;
-  }
-  relay_stream(client, engine);
-  close(engine);
+  return fd;
 }
 
 // The relay's socket on the host's IP:PORT, or -1. Bound by `exec` itself
@@ -1467,12 +1489,57 @@ static int relay_listen(const char *ip, int port) {
   return lfd;
 }
 
+enum relay_kind { ENGINE_TCP, APP_UNIX, BROWSER_CONTROL, BROWSER_HTTP };
+struct relay_target {
+  enum relay_kind kind;
+  int netns, port, guest_tmp;
+  const char *name;
+};
+
+static void relay_serve(int lfd, struct relay_target target, int alive);
+
+// A container-root control connection owns one browser attempt. Its only input
+// is mkdtemp's six-character suffix inside the guest /tmp pinned at launch.
+// The HTTP handler stays in Node, in its 0700 directory, and keeps checking
+// Host, path and OAuth state. Never parse or log HTTP in the relay.
+static void browser_callback(int control, int guest_tmp) {
+  const char prefix[] = "dsh-siwc-";
+  char dir[sizeof(prefix) + 6] = "dsh-siwc-";
+  char *suffix = dir + sizeof(prefix) - 1;
+  struct timeval timeout = {.tv_sec = 3};
+  if (setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+      recv(control, suffix, 6, MSG_WAITALL) != 6 ||
+      strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6)
+    return;
+  int fd = openat(guest_tmp, dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) < 0 || st.st_uid != getuid() || (st.st_mode & 077) != 0)
+    return;
+  char path[64];
+  int endpoint = openat(fd, "http", O_PATH | O_NOFOLLOW | O_CLOEXEC);
+  close(fd);
+  if (endpoint < 0 || fstat(endpoint, &st) < 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())
+    return;
+  snprintf(path, sizeof(path), "/proc/self/fd/%d", endpoint);
+  int lfd = relay_listen("127.0.0.1", 0);
+  struct sockaddr_in address;
+  socklen_t len = sizeof(address);
+  if (lfd < 0 || getsockname(lfd, (struct sockaddr *)&address, &len) < 0 ||
+      send(control, &address.sin_port, sizeof(address.sin_port), MSG_NOSIGNAL) != sizeof(address.sin_port))
+    return;
+  relay_serve(lfd, (struct relay_target){.kind = BROWSER_HTTP, .name = path}, control);
+}
+
 // A child of `exec`, in the host netns, until the wrapper dies: then the
 // write end of ALIVE closes. No signal would do: the wrapper turns into the
 // container's root, which may not signal this host-root process, and the
 // kernel checks the parent-death signal the same way.
-static void relay_serve(int lfd, int port, int netns_fd, int alive) {
-  signal(SIGCHLD, SIG_IGN);
+static void relay_serve(int lfd, struct relay_target target, int alive) {
+  pid_t server = getpid();
+  // A browser may preconnect before its real GET. Bound concurrent HTTP
+  // connections and let the final response drain when the attempt closes.
+  int http_children = 0;
+  signal(SIGCHLD, target.kind == BROWSER_HTTP ? SIG_DFL : SIG_IGN);
   struct pollfd pfd[2] = {{.fd = lfd, .events = POLLIN}, {.fd = alive, .events = POLLIN}};
   for (;;) {
     if (poll(pfd, 2, -1) < 0) {
@@ -1490,16 +1557,49 @@ static void relay_serve(int lfd, int port, int netns_fd, int alive) {
         continue;
       break;
     }
+    // The Unix listener is in the guest netns, but reads credentials in the
+    // host user namespace. Only guest UID 0 maps to this process's app UID.
+    if ((target.kind == APP_UNIX || target.kind == BROWSER_CONTROL) && !same_uid_peer(client)) {
+      close(client);
+      continue;
+    }
+    if (target.kind == BROWSER_HTTP) {
+      while (waitpid(-1, NULL, WNOHANG) > 0)
+        http_children--;
+      if (http_children >= 8) {
+        close(client);
+        continue;
+      }
+    }
     pid_t pid = fork();
     if (pid == 0) {
       close(lfd);
-      prctl(PR_SET_PDEATHSIG, SIGTERM);
-      relay_one(client, netns_fd, port);
+      close(alive);
+      if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != server)
+        _exit(EXIT_FAIL);
+      if (target.kind == BROWSER_CONTROL) {
+        browser_callback(client, target.guest_tmp);
+      } else {
+        int upstream = target.kind == ENGINE_TCP ? connect_engine(target.netns, target.port) :
+                       connect_unix(target.name, target.kind == APP_UNIX);
+        if (upstream >= 0)
+          relay_stream(client, upstream);
+      }
       _exit(0);
     }
+    if (target.kind == BROWSER_HTTP && pid > 0)
+      http_children++;
     close(client);
   }
   close(lfd);
+  if (target.kind == BROWSER_HTTP) {
+    for (int i = 0; http_children && i < 50; i++) {
+      while (waitpid(-1, NULL, WNOHANG) > 0)
+        http_children--;
+      if (http_children)
+        usleep(20000);
+    }
+  }
 }
 
 // netd's tether rules: a hotspot (or USB/Bluetooth tethering) runs and needs
@@ -2027,41 +2127,55 @@ static unsigned mapped_root(pid_t pid, const char *map) {
   return outside;
 }
 
-// The container's way to the app's phone bridge. The app listens on its
-// 127.0.0.1:<port> (its abstract socket is out of reach from another netns);
-// this relay offers that port on the bridge gateway. While a VPN covers the
-// app, Android drops whatever reaches a socket of the app's uid from any
-// interface but the VPN's (eBPF IIF_MATCH, checked per packet against the
-// socket's uid); root has no such rule. So the container's side stays root's:
-// the listening socket, and the accepted ones (accept() gives a socket the
-// uid of whoever accepts it). Each connection's child then becomes the app
-// to connect to it, so the bridge's loopback peer check sees its own uid (lo
-// is exempt from IIF_MATCH). Only the container reaches the gateway address
-// (the monitor's INPUT rule). Failing here leaves the engine without phone
-// tools, not without a launch.
-static void gateway_relay(pid_t init, const int alive[2]) {
-  app_ids.uid = mapped_root(init, "uid_map");
-  app_ids.gid = mapped_root(init, "gid_map");
-  app_ids.ngroups = init_groups(init, app_ids.groups, 32);
-  if (app_ids.uid == (unsigned)-1 || app_ids.gid == (unsigned)-1 || app_ids.ngroups < 0) {
-    say("[net] phone bridge: the app's ids are unreadable from %d; not offered on " NET_GW, (int)init);
-    return;
-  }
-  int lfd = relay_listen(NET_GW, opt.gateway);
-  if (lfd < 0) {
-    say("[net] phone bridge: cannot listen on " NET_GW ":%d: %s", opt.gateway, strerror(errno));
-    return;
-  }
-  pid_t relay = fork();
-  if (relay < 0)
-    die("relay: fork: %s", strerror(errno));
-  if (relay == 0) {
+// Reserve the per-launch name before starting the guest. The wrapper keeps
+// the bound fd (CLOEXEC) for the whole run, including if the listener dies.
+static void unix_relay(pid_t init, int guest_net, const int alive[2], const char *name, int guest_tmp) {
+  uid_t uid = mapped_root(init, "uid_map");
+  gid_t gid = mapped_root(init, "gid_map");
+  if (uid == (uid_t)-1 || gid == (gid_t)-1 || uid == 0 || gid == 0)
+    die("Unix relay: cannot identify the app from container init");
+  int host_net = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+  if (host_net < 0 || setns(guest_net, CLONE_NEWNET) < 0)
+    die("Unix relay: enter container netns: %s", strerror(errno));
+  struct sockaddr_un addr = {0};
+  socklen_t len = unix_address(&addr, name, 1);
+  int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, len) < 0)
+    die("Unix relay: bind container socket: %s", strerror(errno));
+  if (setns(host_net, CLONE_NEWNET) < 0)
+    die("Unix relay: return to host netns: %s", strerror(errno));
+  close(host_net);
+
+  int ready[2];
+  if (pipe2(ready, O_CLOEXEC) < 0)
+    die("Unix relay: pipe: %s", strerror(errno));
+  pid_t pid = fork();
+  if (pid < 0)
+    die("Unix relay: fork: %s", strerror(errno));
+  if (pid == 0) {
+    close(guest_net);
     close(alive[1]);
-    relay_serve(lfd, opt.gateway, -1, alive[0]);
+    close(ready[0]);
+    if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0)
+      die("Unix relay: assume app credentials: %s", strerror(errno));
+    if (listen(lfd, 16) < 0)
+      die("Unix relay: listen: %s", strerror(errno));
+    if (write(ready[1], "1", 1) != 1)
+      _exit(EXIT_FAIL);
+    close(ready[1]);
+    relay_serve(lfd, (struct relay_target){.kind = guest_tmp >= 0 ? BROWSER_CONTROL : APP_UNIX,
+                                          .name = name, .guest_tmp = guest_tmp}, alive[0]);
     _exit(0);
   }
-  close(lfd);
-  say("[net] forwarding " NET_GW ":%d to the app's 127.0.0.1:%d", opt.gateway, opt.gateway);
+  close(ready[1]);
+  char ok;
+  ssize_t n;
+  do {
+    n = read(ready[0], &ok, 1);
+  } while (n < 0 && errno == EINTR);
+  close(ready[0]);
+  if (n != 1)
+    die("Unix relay failed to start");
 }
 
 static volatile sig_atomic_t got_signal;
@@ -2086,35 +2200,45 @@ static int cmd_exec(void) {
   // (CLOEXEC keeps it from the guest command) and closes when we exit,
   // however we exit.
   int alive[2] = {-1, -1};
-  if ((opt.forward || opt.gateway) && pipe2(alive, O_CLOEXEC) < 0)
-    die("relay: pipe: %s", strerror(errno));
-  // The app keeps talking to 127.0.0.1:<port>; the relay listens here in the
-  // host netns and joins the container netns per connection.
-  if (opt.forward) {
+  if (opt.forward || opt.phone_socket || opt.siwc_socket) {
+    if (pipe2(alive, O_CLOEXEC) < 0)
+      die("relay: pipe: %s", strerror(errno));
     char nsp[64];
     snprintf(nsp, sizeof(nsp), "/proc/%d/ns/net", (int)init);
     int netns = open(nsp, O_RDONLY | O_CLOEXEC);
     if (netns < 0)
       die("relay: open %s: %s", nsp, strerror(errno));
-    int lfd = relay_listen("127.0.0.1", opt.forward);
-    if (lfd < 0)
-      die("relay: cannot listen on 127.0.0.1:%d: %s", opt.forward, strerror(errno));
-    say("[net] forwarding 127.0.0.1:%d into the container", opt.forward);
-    pid_t relay = fork();
-    if (relay < 0)
-      die("relay: fork: %s", strerror(errno));
-    if (relay == 0) {
-      close(alive[1]);
-      relay_serve(lfd, opt.forward, netns, alive[0]);
-      _exit(0);
+    if (opt.forward) {
+      int lfd = relay_listen("127.0.0.1", opt.forward);
+      if (lfd < 0)
+        die("relay: cannot listen on 127.0.0.1:%d: %s", opt.forward, strerror(errno));
+      say("[net] forwarding 127.0.0.1:%d into the container", opt.forward);
+      pid_t relay = fork();
+      if (relay < 0)
+        die("relay: fork: %s", strerror(errno));
+      if (relay == 0) {
+        close(alive[1]);
+        relay_serve(lfd, (struct relay_target){.kind = ENGINE_TCP, .netns = netns, .port = opt.forward}, alive[0]);
+        _exit(0);
+      }
+      close(lfd);
     }
-    close(lfd);
+    if (opt.phone_socket)
+      unix_relay(init, netns, alive, opt.phone_socket, -1);
+    if (opt.siwc_socket) {
+      unix_relay(init, netns, alive, opt.siwc_socket, -1);
+      char path[64], browser[80];
+      snprintf(path, sizeof(path), "/proc/%d/root/tmp", (int)init);
+      int tmp = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (tmp < 0)
+        die("SIWC callback: open container tmp: %s", strerror(errno));
+      snprintf(browser, sizeof(browser), "%s.browser", opt.siwc_socket);
+      unix_relay(init, netns, alive, browser, tmp);
+      close(tmp);
+    }
     close(netns);
-  }
-  if (opt.gateway)
-    gateway_relay(init, alive);
-  if (alive[0] >= 0)
     close(alive[0]);
+  }
 
   // The groups the container's processes have: its init's, set at start.
   gid_t groups[32];
@@ -2405,13 +2529,15 @@ int main(int argc, char **argv) {
       if (!f || f > 65535)
         die("bad forward port: %s", v);
       opt.forward = (int)f;
-    } else if (!strcmp(a, "--gateway")) {
-      unsigned long g = number(v, "gateway port");
-      if (!g || g > 65535)
-        die("bad gateway port: %s", v);
-      opt.gateway = (int)g;
-    }
-    else if (!strcmp(a, "--range")) {
+    } else if (!strcmp(a, "--phone-socket")) {
+      if (!phone_name_ok(v))
+        die("bad phone socket name");
+      opt.phone_socket = v;
+    } else if (!strcmp(a, "--siwc-socket")) {
+      if (!siwc_name_ok(v))
+        die("bad SIWC socket name");
+      opt.siwc_socket = v;
+    } else if (!strcmp(a, "--range")) {
       char buf[64];
       snprintf(buf, sizeof(buf), "%s", v);
       char *colon = strchr(buf, ':');
