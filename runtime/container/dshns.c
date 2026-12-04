@@ -1057,10 +1057,12 @@ static void storage_attach(void) {
   say("storage %s on %s", opt.storage, dev);
 }
 
+// Never through a symlink: the app owns the state dir, and what is opened here
+// is chowned (and often truncated) as root.
 static int open_state(const char *name, int flags) {
   char path[4096];
   path_in(path, sizeof(path), opt.state, name);
-  int fd = open(path, flags | O_CLOEXEC, 0644);
+  int fd = open(path, flags | O_CLOEXEC | O_NOFOLLOW, 0644);
   if (fd >= 0)
     fchown(fd, opt.uid, opt.gid);
   return fd;
@@ -1275,11 +1277,22 @@ static void net_base_rules(const struct family *f, int lan) {
                      "ESTABLISHED,RELATED", "-j", "ACCEPT", NULL};
   char *est_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "--state", "ESTABLISHED,RELATED",
                      "-j", "ACCEPT", NULL};
+  // With LAN access off nothing else gets in, whatever netd's chains further on
+  // and the policy would do; disjoint from the rule above, so their order does
+  // not matter when netd's flushes make us insert one of them again.
+  char *new_chk[] = {ipt, "-w", "-C", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
+                     "-j", "DROP", NULL};
+  char *new_add[] = {ipt, "-w", "-I", "FORWARD", "1", "-o", NET_BRIDGE, "-m", "state", "!", "--state",
+                     "ESTABLISHED,RELATED", "-j", "DROP", NULL};
+  char *new_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
+                     "-j", "DROP", NULL};
   if (lan) {
     ipt_ensure(open_chk, open_add);
     ipt_remove(est_chk, est_del);
+    ipt_remove(new_chk, new_del);
   } else {
     ipt_ensure(est_chk, est_add);
+    ipt_ensure(new_chk, new_add);
     ipt_remove(open_chk, open_del);
   }
   // The gateway address is the container's way to the app (the phone bridge
@@ -1324,7 +1337,7 @@ static void net_policy(const struct family *f) {
   }
   free(buf);
   if (!have_to) {
-    char *del[] = {IP_BIN, ip, "rule", "del", "pref", NET_RULE_TO, NULL};
+    char *del[] = {IP_BIN, ip, "rule", "del", "to", sub, "pref", NET_RULE_TO, NULL};
     run_quiet(del);
     char *add[] = {IP_BIN, ip, "rule", "add", "to", sub, "lookup", "main", "pref", NET_RULE_TO, NULL};
     if (run_quiet(add) != 0)
@@ -1333,7 +1346,7 @@ static void net_policy(const struct family *f) {
   if (!table[0])
     return;
   if (!have_from) {
-    char *del[] = {IP_BIN, ip, "rule", "del", "pref", NET_RULE_FROM, NULL};
+    char *del[] = {IP_BIN, ip, "rule", "del", "from", sub, "pref", NET_RULE_FROM, NULL};
     run_quiet(del);
     char *lookup[] = {IP_BIN, ip, "rule", "add", "from", sub, "lookup", table, "pref", NET_RULE_FROM, NULL};
     char *block[] = {IP_BIN, ip, "rule", "add", "from", sub, table + 1, "pref", NET_RULE_FROM, NULL};
@@ -1552,14 +1565,18 @@ static void net_cleanup(void) {
     char *est_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "--state", "ESTABLISHED,RELATED",
                        "-j", "ACCEPT", NULL};
     run_quiet(est_del);
+    char *new_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
+                       "-j", "DROP", NULL};
+    run_quiet(new_del);
     char *gw_del[] = {ipt, "-w", "-D", "INPUT", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
     run_quiet(gw_del);
     char *mss_del[] = {ipt, "-w", "-t", "mangle", "-D", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j",
                        "TCPMSS", "--clamp-mss-to-pmtu", NULL};
     run_quiet(mss_del);
-    char *r1[] = {IP_BIN, ip, "rule", "del", "pref", NET_RULE_TO, NULL};
+    // Ours only: by the subnet as well as the preference.
+    char *r1[] = {IP_BIN, ip, "rule", "del", "to", sub, "pref", NET_RULE_TO, NULL};
     run_quiet(r1);
-    char *r2[] = {IP_BIN, ip, "rule", "del", "pref", NET_RULE_FROM, NULL};
+    char *r2[] = {IP_BIN, ip, "rule", "del", "from", sub, "pref", NET_RULE_FROM, NULL};
     run_quiet(r2);
   }
   // The bridge's IPv6 route is in main, not in the device's table (see net_setup).
@@ -2183,30 +2200,42 @@ static int cmd_exec(void) {
 // stop / status -------------------------------------------------------------
 
 // Once init is reaped, the lock is the monitor's until it has torn down and
-// exited (see monitor).
-static void teardown_wait(void) {
+// exited (see monitor). False, said why: it still holds it, or no lock opens.
+static int teardown_wait(void) {
   int lock = open_state("lock", O_RDWR | O_CREAT);
-  for (int i = 0; lock >= 0 && i < TEARDOWN_WAIT_S * 10 && flock(lock, LOCK_EX | LOCK_NB) < 0; i++)
+  if (lock < 0) {
+    if (errno == ENOENT)
+      return 1; // no state dir: never started
+    say("lock %s/lock: %s", opt.state, strerror(errno));
+    return 0;
+  }
+  int locked = 0;
+  for (int i = 0; i < TEARDOWN_WAIT_S * 10 && !(locked = flock(lock, LOCK_EX | LOCK_NB) == 0); i++)
     usleep(100000);
-  if (lock >= 0)
-    close(lock);
+  close(lock);
+  if (!locked)
+    say("container init is gone but its teardown has not finished in %ds", TEARDOWN_WAIT_S);
+  return locked;
+}
+
+// "stopped" only once init is gone and torn down: the app deletes, backs up
+// or restores the container's files next.
+static int stop_done(void) {
+  if (!teardown_wait())
+    die("not stopped; stop again");
+  printf("stopped\n");
+  return 0;
 }
 
 static int cmd_stop(void) {
   pid_t init = running_init();
-  if (!init) {
-    teardown_wait();
-    printf("stopped\n");
-    return 0;
-  }
+  if (!init)
+    return stop_done();
   kill(init, SYSTEMD_HALT);
   // Until the monitor has reaped init, then until it has torn down.
   for (int i = 0; i < opt.timeout * 10; i++) {
-    if (!running_init()) {
-      teardown_wait();
-      printf("stopped\n");
-      return 0;
-    }
+    if (!running_init())
+      return stop_done();
     usleep(100000);
   }
   say("container did not halt in %ds; killing it", opt.timeout);
@@ -2217,9 +2246,9 @@ static int cmd_stop(void) {
   kill(init, SIGKILL);
   for (int i = 0; i < 50 && running_init(); i++)
     usleep(100000);
-  teardown_wait();
-  printf("stopped\n");
-  return 0;
+  if (running_init())
+    die("container init %d is still there after SIGKILL; stop again", init);
+  return stop_done();
 }
 
 // Grows the storage image (never shrinks it). A running container's

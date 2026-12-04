@@ -116,7 +116,9 @@ internal class SystemEngine(
      */
     fun beforeLaunch(safe: Boolean, storage: Boolean, owned: () -> Boolean): SystemContainer.Preference? {
         val preference = preference()
-        if (!preference.requested || safe || !owned()) return preference
+        // Every launch method uses /root, which a backup reads and a restore replaces: a launch
+        // asked for during one waits for it (the container's own start takes the lock below).
+        if (!preference.requested || safe || !owned()) return synchronized(lock) { preference }
         val error = runCatching { synchronized(lock) { prepare(if (storage) PhoneStorage.binds() else emptyList()) } }
             .exceptionOrNull() ?: return preference
         synchronized(controller) { if (owned()) launchFailed(error.message ?: "container start") }
@@ -196,6 +198,11 @@ internal class SystemEngine(
                         return@synchronized
                     }
                     check(action == "grow" || !engineInside()) { "stop the engine first: it runs in the system container" }
+                    if (action == "backup" || action == "restore") {
+                        check(host.engine == null && controller.phase !in ENGINE_BUSY) {
+                            "stop the engine first: every launch method uses /root, which a backup reads and a restore replaces"
+                        }
+                    }
                     busy = true
                     host.emitStatus()
                     try {
@@ -207,7 +214,7 @@ internal class SystemEngine(
                             "grow" -> SystemContainer.grow(app, ::log)
                             "backup" -> {
                                 check(PhoneStorage.isGranted(app)) { "backups need 「访问手机文件」" }
-                                if (SystemContainer.running(app)) check(SystemContainer.stop(app, ::log)) { "system container did not stop" }
+                                check(SystemContainer.stopIfRunning(app, ::log)) { "system container did not stop" }
                                 SystemContainer.backup(app, host.installer.rootfs, uid, gid, SystemContainer.supplementaryGroups(), ::log)
                             }
                             "restore" -> {
@@ -242,7 +249,7 @@ internal class SystemEngine(
             while ((host.engine != null || controller.phase in ENGINE_MOVING) && SystemClock.elapsedRealtime() < deadline) {
                 Thread.sleep(200)
             }
-            val down = synchronized(lock) { !SystemContainer.running(app) || SystemContainer.stop(app, ::log) }
+            val down = synchronized(lock) { SystemContainer.stopIfRunning(app, ::log) }
             host.flushLogs()
             main.post { onDone(down) }
         }
@@ -250,7 +257,7 @@ internal class SystemEngine(
 
     /** Reset's step before the runtime goes: the container's /root and DSH layer are binds into it. */
     fun stopForReset() = synchronized(lock) {
-        if (SystemContainer.running(app)) check(SystemContainer.stop(app, ::log)) { "system container did not stop" }
+        check(SystemContainer.stopIfRunning(app, ::log)) { "system container did not stop" }
     }
 
     private companion object {

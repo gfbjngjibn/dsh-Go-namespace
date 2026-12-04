@@ -42174,6 +42174,12 @@ abstract class L10n {
   /// **'先停止容器，再把系统、容器存储和 /root 打包到 Download/DSH-Go/backups。备份里有对话和 API 配置，请妥善保管。'**
   String get phoneSystemBackupHint;
 
+  /// No description provided for @phoneSystemBackupStopEngine.
+  ///
+  /// In zh, this message translates to:
+  /// **'备份和恢复要读写 /root，请先停止引擎。'**
+  String get phoneSystemBackupStopEngine;
+
   /// No description provided for @phoneSystemBackupNeedsStorage.
   ///
   /// In zh, this message translates to:

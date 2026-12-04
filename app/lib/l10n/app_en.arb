@@ -7010,6 +7010,7 @@
   "phoneSystemLanAccessHint": "Devices on the same hotspot or LAN can reach the container's services directly (databases, web pages, ports published with docker -p). Most of them have no password, so turn this on only on networks you trust. A computer on the same Wi-Fi also needs a route to 10.213.0.0/16 via this phone. Phone control stays open to the container only. Applies at once.",
   "phoneSystemBackup": "Back up system container",
   "phoneSystemBackupHint": "Stops the container, then packs the system, the container storage and /root into Download/DSH-Go/backups. The backup holds your chats and API settings: keep it safe.",
+  "phoneSystemBackupStopEngine": "Backup and restore read and write /root: stop the engine first.",
   "phoneSystemBackupNeedsStorage": "Backup and restore need Access phone files, turned on in Settings.",
   "phoneSystemBackupDone": "Backed up to Download/DSH-Go/backups",
   "phoneSystemRestore": "Restore from backup",

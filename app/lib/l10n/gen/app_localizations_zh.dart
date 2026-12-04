@@ -22922,6 +22922,9 @@ class L10nZh extends L10n {
   String get phoneSystemBackupHint => '先停止容器，再把系统、容器存储和 /root 打包到 Download/DSH-Go/backups。备份里有对话和 API 配置，请妥善保管。';
 
   @override
+  String get phoneSystemBackupStopEngine => '备份和恢复要读写 /root，请先停止引擎。';
+
+  @override
   String get phoneSystemBackupNeedsStorage => '备份和恢复需要先在设置里打开「访问手机文件」。';
 
   @override

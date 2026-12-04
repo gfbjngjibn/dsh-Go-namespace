@@ -24231,6 +24231,9 @@ class L10nEn extends L10n {
       'Stops the container, then packs the system, the container storage and /root into Download/DSH-Go/backups. The backup holds your chats and API settings: keep it safe.';
 
   @override
+  String get phoneSystemBackupStopEngine => 'Backup and restore read and write /root: stop the engine first.';
+
+  @override
   String get phoneSystemBackupNeedsStorage => 'Backup and restore need Access phone files, turned on in Settings.';
 
   @override

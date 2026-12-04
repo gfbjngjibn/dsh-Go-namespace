@@ -467,6 +467,14 @@ object SystemContainer {
         (listOf(runtime) + listOfNotNull(launcher) + startArgs.drop(1) +
             if (dockerTakeover) listOf("docker-takeover", DOCKER_CONFIG) else emptyList()).joinToString("\n")
 
+    /**
+     * For what must not meet a live container (delete, backup, reset, quit): stops it unless it
+     * never left an init.pid. Not [running]'s guess, which a clock set forward can fool: dshns
+     * itself answers, at once when the init.pid is stale. False: it did not stop.
+     */
+    fun stopIfRunning(context: Context, log: (String) -> Unit): Boolean =
+        !File(layout(context).state, "init.pid").exists() || stop(context, log)
+
     /** Asks systemd to shut down, which dshns cuts short after [STOP_TIMEOUT_S]; blocking. */
     fun stop(context: Context, log: (String) -> Unit): Boolean {
         val layout = layout(context)
@@ -502,10 +510,10 @@ object SystemContainer {
 
     /**
      * Writes everything of the stopped container (its system, the storage, /root) to a new
-     * file in [BACKUP_DIR]; returns its name. Blocking, minutes for a big storage.
+     * file in [BACKUP_DIR]; returns its name. Blocking, minutes for a big storage. `dshns run`
+     * refuses a container that runs.
      */
     fun backup(context: Context, prootRootfs: File, uid: Int, gid: Int, groups: List<Int>, log: (String) -> Unit): String {
-        check(!running(context)) { "stop the system container first" }
         check(installedVersion(context) != null) { "no system container to back up" }
         val dir = File(BACKUP_DIR)
         check(dir.isDirectory || dir.mkdirs()) { "cannot create $BACKUP_DIR" }
@@ -532,11 +540,20 @@ object SystemContainer {
     /**
      * Replaces the container with backup [name]: deletes it, unpacks the bundled image for its
      * tools, then extracts the backup over it (the image's own files it no longer had stay).
+     * The backup is read through first: a damaged one would leave neither container. What
+     * fails after that (no space left, say) the same backup can be restored again.
      */
     fun restore(context: Context, image: Image, name: String, prootRootfs: File, uid: Int, gid: Int, groups: List<Int>, log: (String) -> Unit) {
         val file = File(BACKUP_DIR, name)
         require(name.startsWith(BACKUP_PREFIX) && name.endsWith(BACKUP_SUFFIX) && '/' !in name && file.isFile) { "no backup $name" }
         val storageSize = restoredStorageSize(storageUse(context)?.first, file.length())
+        log("[dsh-app] checking backup $name")
+        val unpacked = try {
+            unpackedSize(file)
+        } catch (e: IOException) {
+            throw IOException("backup $name is damaged or incomplete (${e.message}); the system container was left as it was", e)
+        }
+        log("[dsh-app] backup $name is whole (${unpacked shr 20} MB unpacked)")
         remove(context, log)
         install(context, image, { _, _ -> }, log)
         val started = System.currentTimeMillis()
@@ -545,6 +562,21 @@ object SystemContainer {
         }
         if (code != 0) throw IOException("restore failed (exit $code); delete the system container and try again")
         log("[dsh-app] system container restored from $name in ${(System.currentTimeMillis() - started) / 1000}s")
+    }
+
+    /**
+     * What a gzip [file] unpacks to, read to its end: one cut short or damaged throws (an
+     * EOFException or a ZipException for its CRC), as gzip -t would.
+     */
+    internal fun unpackedSize(file: File): Long = java.util.zip.GZIPInputStream(file.inputStream(), 1 shl 20).use { input ->
+        val buffer = ByteArray(1 shl 20)
+        var total = 0L
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            total += n
+        }
+        total
     }
 
     /**
@@ -574,7 +606,7 @@ object SystemContainer {
      * (plain su); the container must be stopped first.
      */
     fun remove(context: Context, log: (String) -> Unit) {
-        if (running(context)) check(stop(context, log)) { "system container did not stop" }
+        check(stopIfRunning(context, log)) { "system container did not stop" }
         val layout = layout(context)
         val targets = listOf(layout.rootfs, layout.staging, layout.state, layout.storage).filter { it.exists() }
         if (targets.isEmpty()) return

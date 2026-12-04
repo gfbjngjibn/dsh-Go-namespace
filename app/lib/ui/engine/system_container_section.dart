@@ -139,6 +139,8 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
     final running = status.system.running;
     // Stopping the container would take the engine down with it: stop the engine first.
     final engineInside = status.system.engineActive;
+    // Every launch method uses /root, which a backup reads and a restore replaces.
+    final engineUp = status.phase == RuntimePhase.running || status.phase.isBusy;
     final runtimeReady = !status.runtimeMissing && status.phase != RuntimePhase.installing;
     final storage = status.system.storage;
     final backups = status.system.backups;
@@ -208,11 +210,11 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
             title: l10n.phoneSystemBackup,
             subtitle: backups == null
                 ? l10n.phoneSystemBackupNeedsStorage
-                : engineInside
-                ? l10n.phoneSystemStopEngineFirst
+                : engineUp
+                ? l10n.phoneSystemBackupStopEngine
                 : l10n.phoneSystemBackupHint,
             chevron: false,
-            onTap: busy || backups == null || engineInside
+            onTap: busy || backups == null || engineUp
                 ? null
                 : () => _run('backup', done: l10n.phoneSystemBackupDone),
           ),
@@ -224,11 +226,11 @@ class _SystemContainerSectionState extends ConsumerState<SystemContainerSection>
               ? l10n.phoneSystemBackupNeedsStorage
               : backups.isEmpty
               ? l10n.phoneSystemRestoreNone
-              : engineInside
-              ? l10n.phoneSystemStopEngineFirst
+              : engineUp
+              ? l10n.phoneSystemBackupStopEngine
               : l10n.phoneSystemRestoreHint,
           chevron: false,
-          onTap: busy || backups == null || backups.isEmpty || engineInside || !runtimeReady
+          onTap: busy || backups == null || backups.isEmpty || engineUp || !runtimeReady
               ? null
               : () => _restore(backups),
         ),

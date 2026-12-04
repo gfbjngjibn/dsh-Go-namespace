@@ -255,6 +255,24 @@ class SystemContainerTest {
         assertTrue(SystemContainer.runArgs(layout, prootRootfs, 1, 1, emptyList(), "x", 48 * gb).contains("${48 * gb}"))
     }
 
+    @Test fun aBackupCutShortOrDamagedFailsItsCheckBeforeTheRestoreDeletesAnything() {
+        val dir = kotlin.io.path.createTempDirectory("backup").toFile()
+        try {
+            val data = ByteArray(3 shl 20) { (it * 31 % 251).toByte() }
+            val whole = File(dir, "whole.tar.gz")
+            java.util.zip.GZIPOutputStream(whole.outputStream()).use { it.write(data) }
+            assertEquals(data.size.toLong(), SystemContainer.unpackedSize(whole))
+            val bytes = whole.readBytes()
+            val cut = File(dir, "cut.tar.gz").apply { writeBytes(bytes.copyOf(bytes.size / 2)) }
+            assertThrows(java.io.EOFException::class.java) { SystemContainer.unpackedSize(cut) }
+            // The trailer's CRC no longer matches.
+            val damaged = File(dir, "damaged.tar.gz").apply { writeBytes(bytes.copyOf().also { it[it.size - 8] = (it[it.size - 8] + 1).toByte() }) }
+            assertThrows(java.util.zip.ZipException::class.java) { SystemContainer.unpackedSize(damaged) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun guestKeepsTheCommandFromEnvAndReadsCwdAndBinds() {
         val guest = SystemContainer.guest(listOf("/lib/libproot.so", "--cwd=/root/workspace", "-b", "/dev",
             "-b", "/storage/emulated/0:/sdcard", "--bind=/storage") + this.guest)

@@ -13616,6 +13616,7 @@
   "phoneSystemLanAccessHint": "打开后，同一热点或局域网里的设备可以直接访问容器里的服务（数据库、网页、docker -p 发布的端口）。这些服务大多没有密码保护，只在你信任的网络里打开。同一 Wi-Fi 下的电脑还要加一条经本机到 10.213.0.0/16 的路由。手机操控始终只对容器开放。立即生效。",
   "phoneSystemBackup": "备份系统容器",
   "phoneSystemBackupHint": "先停止容器，再把系统、容器存储和 /root 打包到 Download/DSH-Go/backups。备份里有对话和 API 配置，请妥善保管。",
+  "phoneSystemBackupStopEngine": "备份和恢复要读写 /root，请先停止引擎。",
   "phoneSystemBackupNeedsStorage": "备份和恢复需要先在设置里打开「访问手机文件」。",
   "phoneSystemBackupDone": "已备份到 Download/DSH-Go/backups",
   "phoneSystemRestore": "从备份恢复",
