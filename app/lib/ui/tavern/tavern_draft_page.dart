@@ -1,5 +1,4 @@
-// A draft (STAGE2-IMPLEMENTATION-R3 §6): its changes by resource, each with
-// what it was and what it becomes; the ones ticked go to the real card or
+// A draft: its changes by resource, each with what it was and what it becomes; the ones ticked go to the real card or
 // book with 应用, or to a new one with 另存为新的. The AI changes the draft
 // from the box at the bottom and never the real thing.
 
@@ -9,6 +8,7 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_authoring.dart';
 import '../../tavern/tavern_provider.dart';
@@ -391,6 +391,7 @@ class _TavernDraftPageState extends ConsumerState<TavernDraftPage> {
     final l10n = context.l10n;
     final draft = _draft!;
     if (!await confirmDelete(context, title: l10n.tavernDraftDeleteTitle, body: l10n.tavernDraftDeleteBody)) return;
+    Feel.thud();
     try {
       await _tavern.deleteAuthoringDraft(draft.id, draftRevision: draft.draftRevision);
     } on TavernAuthoringException catch (e) {
@@ -801,7 +802,7 @@ class _ChangeTile extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(4, 6, SettingsMetrics.inset, 6),
         child: Row(
           children: [
-            Checkbox(value: selected || applied, onChanged: applied ? null : (on) => onSelected(on ?? false)),
+            Checkbox(value: selected || applied, onChanged: applied ? null : feelCheck((on) => onSelected(on ?? false))),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

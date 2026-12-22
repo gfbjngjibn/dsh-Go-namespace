@@ -64,7 +64,7 @@ class SystemStatus {
   /// The app owns the container's Docker configuration (daemon.json).
   final bool dockerTakeover;
 
-  /// 「局域网访问容器」: traffic routed to the container's subnet may reach its services.
+  /// Enable external access to wildcard IPv4 TCP publications by Docker and Podman.
   final bool lanAccess;
 
   /// The Docker/Podman storage image: its ceiling and what it takes on the phone (null before the first start).

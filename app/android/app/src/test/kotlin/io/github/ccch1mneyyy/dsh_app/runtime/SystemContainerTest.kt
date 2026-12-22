@@ -41,19 +41,23 @@ class SystemContainerTest {
             "--rootfs", "/data/user/0/app/files/system/rootfs", "--uid", "10346", "--gid", "10346", "--range", "2100000000:1048575",
             "--storage", "/data/user/0/app/files/system/storage.img", "--storage-size", "${32L shl 30}", "--level", LEVEL,
             "--groups", "3003,9997"), args.take(22))
-        assertEquals("--net", args.last())
-        val binds = args.drop(22).dropLast(1).chunked(2).onEach { assertEquals("--bind", it[0]) }.map { it[1] }
+        assertFalse("--net" in args)
+        val binds = args.drop(22).chunked(2).onEach { assertEquals("--bind", it[0]) }.map { it[1] }
         val r = prootRootfs.path
         assertEquals(listOf("$r/root:/root", "$r/opt/dsh:/opt/dsh", "$r/opt/node:/opt/node", "$r/opt/python:/opt/python",
             "$r/opt/dsh-go:/opt/dsh-go", "$r/opt/dsh-app:/opt/dsh-app", "$r/usr/local:/usr/local", "$r/etc/dsh-app:/etc/dsh-app",
             "$r/var/lib/dsh-app:/var/lib/dsh-app", "$r/etc:/run/dsh-go/proot-etc:ro",
-            "/storage/emulated/0:/sdcard", "/storage:/storage"), binds)
+            "/storage/emulated/0:/sdcard", "/storage:/storage"), binds.dropLast(6))
+        val n = layout.network.path
+        assertEquals(listOf("$n:/run/dsh-net:ro", "$n/dsh-netns.service:/run/systemd/system/dsh-netns.service:ro",
+            "$n/dsh-net.service:/run/systemd/system/dsh-net.service:ro") +
+            listOf("docker", "containerd", "podman").map { "$n/daemon.conf:/run/systemd/system/$it.service.d/90-dsh-net.conf:ro" },
+            binds.takeLast(6))
     }
 
     @Test fun dockerTakeoverChangesOnlyTheSignatureNotTheLaunchersArguments() {
         val args = SystemContainer.startArgs(layout, prootRootfs, emptyList(), 10346, 10346, emptyList())
-        assertEquals(listOf("--net"), args.takeLast(1))
-        assertFalse(args.any { it.contains("docker") })
+        assertFalse(args.any { it.contains("daemon.json") })
         assertNotEquals(SystemContainer.signature("r15", args), SystemContainer.signature("r15", args, dockerTakeover = true))
         assertEquals(SystemContainer.signature("r15", args), SystemContainer.signature("r15", args, dockerTakeover = false))
         // A new daemon.json in an app update restarts the container, so Docker reads it.
@@ -170,19 +174,19 @@ class SystemContainerTest {
         }
     }
 
-    @Test fun execWithAForwardMapsTheAppLoopbackPort() {
+    @Test fun execSharesLoopbackWithoutReservingTheEnginePort() {
         val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
-        val command = SystemContainer.execCommand(layout, proot, 3080)
+        val command = SystemContainer.execCommand(layout, proot)
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--") + guest, shellWords(command[4]))
+            "--cwd", "/root/workspace", "--level", LEVEL, "--") + guest, shellWords(command[4]))
     }
 
     @Test fun execOffersThisLaunchsPhoneSocketToTheContainer() {
         val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
         val name = "dsh-app.phone.0123456789abcdef"
-        val command = SystemContainer.execCommand(layout, proot, 3080, name)
+        val command = SystemContainer.execCommand(layout, proot, name)
         assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--level", LEVEL, "--forward", "3080", "--phone-socket", name, "--") + guest, shellWords(command[4]))
+            "--cwd", "/root/workspace", "--level", LEVEL, "--phone-socket", name, "--") + guest, shellWords(command[4]))
     }
 
     @Test fun siwcRelayCanStartIndependentlyOfThePhoneBridge() {

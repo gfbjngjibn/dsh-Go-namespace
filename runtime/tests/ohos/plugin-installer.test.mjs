@@ -64,6 +64,53 @@ async function selected(dir, name = 'root') {
 }
 const opts = fetchImpl => ({ fetchImpl, outputBytes: 8192, lookupTimeoutMs: 1000 });
 
+async function profileBytesFixture(t, bytes) {
+  const dir = await mkdtemp(join(tmpdir(), 'ohos-installer-profile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'package.json'), bytes);
+  return dir;
+}
+
+test('profile leading BOM is accepted without changing the rollback bytes', async t => {
+  const original = Buffer.from('\uFEFF' + JSON.stringify({ name: 'profile',
+    description: 'keep\uFEFFinside', dependencies: {} }, null, 2) + '\n');
+  const dir = await profileBytesFixture(t, original), path = join(dir, 'package.json');
+  const fetchImpl = packages({ root: { '1.0.0': { files: { 'index.js': 'module.exports = 1;' } } } });
+  const tx = beginTransaction(dir);
+  try {
+    const result = await runProfileOperation({ dir }, ['add', 'root@1'], opts(fetchImpl));
+    assert.equal(result.exitCode, 0, result.output);
+    const manifest = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(manifest.dependencies.root, '1.0.0');
+    assert.equal(manifest.description, 'keep\uFEFFinside');
+    assert.equal(createRequire(path)(join(await selected(dir), 'index.js')), 1);
+    assert.notDeepEqual(await readFile(path), original);
+  } finally { tx.finish(false); }
+  assert.deepEqual(await readFile(path), original);
+  await assert.rejects(readFile(join(dir, '.plugin-manager/ohos/active.json')), { code: 'ENOENT' });
+});
+
+for (const [label, text] of [
+  ['two leading BOMs', '\uFEFF\uFEFF{"name":"profile","dependencies":{}}\n'],
+  ['malformed JSON after a BOM', '\uFEFF{"name":"profile","dependencies":}\n'],
+]) test(`profile rejects ${label} before fetching and preserves its bytes`, async t => {
+  const original = Buffer.from(text), dir = await profileBytesFixture(t, original);
+  const path = join(dir, 'package.json');
+  let requests = 0;
+  const tx = beginTransaction(dir);
+  try {
+    const result = await runProfileOperation({ dir }, ['add', 'root@1'], opts(async () => {
+      requests++;
+      throw new Error('invalid profile must fail before fetching');
+    }));
+    assert.equal(result.exitCode, 1);
+    assert.match(result.output, /invalid-data/);
+    assert.equal(requests, 0);
+    assert.deepEqual(await readFile(path), original);
+  } finally { tx.finish(false); }
+  assert.deepEqual(await readFile(path), original);
+});
+
 test('installs actual archives, pins conflicts and resolves locked dependencies through Node without links', async t => {
   const dir = await fixture(t);
   const fetchImpl = packages({ root: { '1.0.0': { manifest: { dependencies: { a: '1', b: '2' } },
@@ -162,4 +209,36 @@ test('tampered download and cancellation mid-download restore the entire attempt
     assert.deepEqual(await readdir(join(dir, '.plugin-manager/ohos/generations')), []);
     tx.finish(false);
   }
+});
+
+test('accepts npm-normalized bin object against string or ./-prefixed archive bin while rejecting drift (#1441)', async t => {
+  const dir = await fixture(t);
+  const goodFetch = packages({
+    'image-size': {
+      '2.0.2': {
+        manifest: { bin: { 'image-size': 'bin/image-size.js' } },
+        archiveManifest: { name: 'image-size', version: '2.0.2', bin: './bin/image-size.js' },
+        files: { 'index.js': 'module.exports = 202;', 'bin/image-size.js': '#!/usr/bin/env node\n' },
+      },
+    },
+  });
+  let tx = beginTransaction(dir);
+  const ok = await runProfileOperation({ dir }, ['add', 'image-size@2.0.2'], opts(goodFetch));
+  assert.equal(ok.exitCode, 0, ok.output);
+  tx.finish(true);
+
+  const badFetch = packages({
+    'tampered-bin': {
+      '1.0.0': {
+        manifest: { bin: { 'tampered-bin': 'bin/good.js' } },
+        archiveManifest: { name: 'tampered-bin', version: '1.0.0', bin: 'bin/evil.js' },
+        files: { 'index.js': 'module.exports = 1;' },
+      },
+    },
+  });
+  tx = beginTransaction(dir);
+  const bad = await runProfileOperation({ dir }, ['add', 'tampered-bin@1.0.0'], opts(badFetch));
+  assert.equal(bad.exitCode, 1);
+  assert.match(bad.output, /manifest.*bin/);
+  tx.finish(false);
 });

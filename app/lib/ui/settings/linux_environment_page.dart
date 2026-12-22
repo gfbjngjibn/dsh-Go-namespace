@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/ohos_linux_runtime.dart';
 import '../../runtime/runtime_state.dart' show runtimeBridgeProvider;
@@ -115,6 +116,8 @@ class _LinuxEnvironmentPageState extends ConsumerState<LinuxEnvironmentPage> {
 
   Future<void> _reinstall() async {
     if (!await confirmLinuxReinstall(context) || !mounted) return;
+    // Everything in Linux is deleted first.
+    Feel.thud();
     await _linux.reinstall();
   }
 
@@ -173,6 +176,10 @@ class _LinuxEnvironmentPageState extends ConsumerState<LinuxEnvironmentPage> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final theme = Theme.of(context);
+    // The install you watched finished and Linux came up.
+    ref.listen(ohosLinuxProvider.select((v) => v.state), (before, now) {
+      if (before == OhosLinuxState.installing && now == OhosLinuxState.enabled) Feel.finished();
+    });
     final view = ref.watch(ohosLinuxProvider);
     final snapshot = view.snapshot;
     final (tone, label) = linuxStatus(l10n, view);

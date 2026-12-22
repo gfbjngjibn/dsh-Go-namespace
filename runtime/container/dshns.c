@@ -2,8 +2,8 @@
 // (`su -W --ksu-no-new-privs -c ...`), statically linked against bionic.
 //
 //   dshns start  --name N --state DIR --rootfs DIR --uid U --gid G [--groups G1,G2...] --range BASE:COUNT
-//                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--net] [--level LEVEL]
-//   dshns exec   --name N --state DIR [--cwd DIR] [--forward PORT] [--phone-socket NAME] [--siwc-socket NAME] [--level LEVEL] -- ARGV...
+//                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--level LEVEL]
+//   dshns exec   --name N --state DIR [--cwd DIR] [--phone-socket NAME] [--siwc-socket NAME] [--level LEVEL] -- ARGV...
 //   dshns stop   --name N --state DIR [--timeout SECONDS]
 //   dshns status --name N --state DIR
 //   dshns run    (start's options) -- ARGV
@@ -15,13 +15,9 @@
 // other uids map to an unused host range for system users. systemd runs as
 // PID 1 in a delegated cgroup2 subtree, so it can manage its own services and
 // the container leaves the app's cgroup (and Android's phantom process killer).
-// The container gets its own network namespace: CLONE_NEWNET is part of the
-// same clone as CLONE_NEWUSER, so the namespace belongs to the container's
-// user namespace and root inside can manage it (Docker needs that). The
-// monitor, real root in the host namespace, wires the host side (bridge, veth,
-// NAT and the Android policy rules that make the container follow the app's
-// own uplink, VPN included) and keeps them alive. The container's root keeps
-// the app's supplementary groups (unmapped inside, so shown as nogroup): with
+// Ubuntu shares Android networking. systemd gives only the container daemons
+// a private network namespace, connected by pasta as the app uid. The
+// container's root keeps the app's supplementary groups: with
 // them it reaches what the app reaches, such as /storage.
 //
 // Adapted in part from Droidspaces (GPL-3.0-or-later, Copyright (C) 2026
@@ -53,8 +49,6 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -110,9 +104,7 @@ static struct {
   int ngroups;
   struct bind binds[64];
   int nbinds, timeout;
-  int net;             // create a network namespace and wire the host side
-  int forward;         // `exec`: host loopback port to forward into the netns
-  const char *phone_socket;  // per-launch abstract name, shared by the two network namespaces
+  const char *phone_socket;  // per-launch abstract guest name
   const char *siwc_socket;
   const char *level;   // the app's SELinux level, for the programs the container runs
   char **argv;
@@ -518,7 +510,7 @@ static int bind_into(const char *host, const char *guest, int ro) {
 // rootfs (a mount made in the container's user namespace, like its /dev, is
 // nodev), owned by the container's root and open to all its users, as in an
 // unprivileged LXC container: a tun device can only be made in the
-// container's own netns, and a FUSE mount is seen only in the container.
+// private netns of a guest process, and a FUSE mount is seen only in the container.
 static const struct {
   const char *name;
   unsigned major, minor;
@@ -710,8 +702,6 @@ static void child_fail(int booted, const char *what) {
   child_abort(booted, msg);
 }
 
-static void child_network(void);
-
 // The app's SELinux level (--level): the programs the container runs take it
 // on at execve, so what they create in the app's data (the shared /root, the
 // container's rootfs) carries the app's categories. Android lets an app touch
@@ -794,8 +784,6 @@ static int container_main(void *arg) {
   const char *home = opt.storage ? home_on_storage() : NULL;
   if (home)
     child_abort(p->booted, home);
-  if (opt.net)
-    child_network();
   if (exec_at_level() < 0)
     child_fail(p->booted, "selinux level");
 
@@ -1070,301 +1058,9 @@ static int open_state(const char *name, int flags) {
   return fd;
 }
 
-// Network -------------------------------------------------------------------
-//
-// The container's netns is created by the clone in spawn(); the monitor (real
-// root, host netns) does the host plumbing while the child waits for its `go`
-// pipe, and the child configures eth0 after pivot_root. `exec` joins the netns;
-// `--forward PORT` maps the app's 127.0.0.1:PORT onto the engine's port inside
-// the netns, because the app keeps its loopback origin (a secure context).
-//
-// The policy rules use the app's own routing table: scan `ip rule` for the
-// first `iif lo` rule covering the app uid (a VPN's per-uid rule when one is
-// active) and point the container's traffic at that table, so it follows the
-// same uplink as the app. Without a matching uid rule, netd's default-network
-// rule (fwmark 0x0/0xffff) is used. The monitor re-checks every two seconds,
-// which also repairs whatever netd flushes.
-//
-// IPv6 is the same, on a ULA subnet NATed to the uplink's address: the rules,
-// the policy and the forwarding switch are made once per family.
-
-#define NET_BRIDGE "dsh-br0"
-#define NET_VETH "dsh-v0"
-#define NET_PEER "dsh-p0"
-#define NET_GW "10.213.0.1"
-#define NET_IP "10.213.0.2"
-#define NET_PREFIX 16
-#define NET_SUBNET "10.213.0.0/16"
-#define NET6_GW "fd10:213::1"
-#define NET6_IP "fd10:213::2"
-#define NET6_PREFIX 64
-#define NET6_SUBNET "fd10:213::/64"
-#define NET_RULE_TO "6060"
-#define NET_RULE_FROM "6070"
-#define IP_BIN "/system/bin/ip"
-#define IPT_BIN "/system/bin/iptables"
-#define IP6T_BIN "/system/bin/ip6tables"
-
-struct family {
-  const char *label;    // in log lines
-  const char *ip;       // ip's family flag
-  const char *ipt;      // iptables or ip6tables
-  const char *subnet, *gw;
-  const char *forward;  // the forwarding switch
-  const char *orig;     // in the state dir: the switch before a container first turned it on
-};
-static const struct family NET_FAMILIES[] = {
-    {"", "-4", IPT_BIN, NET_SUBNET, NET_GW, "/proc/sys/net/ipv4/ip_forward", "ip_forward.orig"},
-    {"IPv6 ", "-6", IP6T_BIN, NET6_SUBNET, NET6_GW, "/proc/sys/net/ipv6/conf/all/forwarding", "ip6_forward.orig"},
-};
-#define NET_FAMILY_COUNT (sizeof(NET_FAMILIES) / sizeof(NET_FAMILIES[0]))
-
-// Runs a host tool with no output and returns its exit status (-1 if it did
-// not run at all). The platform's own ip/iptables, never a shell.
-static int run_quiet(char *const argv[]) {
-  pid_t pid = fork();
-  if (pid == 0) {
-    int null = open("/dev/null", O_RDWR);
-    if (null >= 0) {
-      dup2(null, 1);
-      dup2(null, 2);
-      if (null > 2)
-        close(null);
-    }
-    execv(argv[0], argv);
-    _exit(127);
-  }
-  int status;
-  if (pid < 0 || waitpid(pid, &status, 0) != pid)
-    return -1;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
-
-// Runs a host tool and captures stdout (`ip rule` only).
-static int capture(char *const argv[], char *out, size_t size) {
-  int fds[2];
-  if (pipe2(fds, O_CLOEXEC) < 0)
-    return -1;
-  pid_t pid = fork();
-  if (pid == 0) {
-    dup2(fds[1], 1);
-    int null = open("/dev/null", O_WRONLY);
-    if (null >= 0) {
-      dup2(null, 2);
-      if (null > 2)
-        close(null);
-    }
-    close(fds[0]);
-    close(fds[1]);
-    execv(argv[0], argv);
-    _exit(127);
-  }
-  close(fds[1]);
-  size_t used = 0;
-  for (;;) {
-    ssize_t n = read(fds[0], out + used, size - 1 - used);
-    if (n <= 0)
-      break;
-    used += (size_t)n;
-    if (used >= size - 1)
-      break;
-  }
-  out[used] = 0;
-  close(fds[0]);
-  int status;
-  if (pid < 0 || waitpid(pid, &status, 0) != pid)
-    return -1;
-  return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
-
-static void net_command_failed(const char *what) { say("[net] %s failed", what); }
-
-// What the app's own traffic gets: the first `iif lo` rule covering the app
-// uid (a VPN's per-uid rule), else netd's default-network rule. A table name;
-// "!prohibit" (or "!unreachable", "!blackhole") when that first rule blocks the
-// app, as always-on VPN's lockdown does while the VPN is down, so that the
-// container is blocked too; empty when no route to the WAN was found.
-static void app_table_from(const char *buf, char *out, size_t size) {
-  out[0] = 0;
-  char fallback[64] = "";
-  const char *p = buf;
-  while (p && *p) {
-    const char *e = strchr(p, '\n');
-    size_t len = e ? (size_t)(e - p) : strlen(p);
-    char line[1024];
-    if (len >= sizeof(line))
-      len = sizeof(line) - 1;
-    memcpy(line, p, len);
-    line[len] = 0;
-    p = e ? e + 1 : NULL;
-    if (!strstr(line, "iif lo") || strstr(line, " oif "))
-      continue;
-    const char *block = strstr(line, "unreachable") ? "unreachable"
-                        : strstr(line, "prohibit")  ? "prohibit"
-                        : strstr(line, "blackhole") ? "blackhole"
-                                                    : NULL;
-    const char *lookup = strstr(line, "lookup ");
-    char table[64] = "";
-    if (lookup && (sscanf(lookup + 7, "%63s", table) != 1 || !table[0]))
-      continue;
-    const char *ur = strstr(line, "uidrange ");
-    if (ur) {
-      unsigned lo = 0, hi = 0;
-      if (sscanf(ur + 9, "%u-%u", &lo, &hi) == 2 && lo <= opt.uid && opt.uid <= hi) {
-        if (block) {
-          snprintf(out, size, "!%s", block);
-          return;
-        }
-        if (table[0]) {
-          snprintf(out, size, "%s", table);
-          return;
-        }
-      }
-      continue;
-    }
-    if (block || !table[0])
-      continue;
-    if (!fallback[0] && strstr(line, "fwmark 0x0/0xffff"))
-      snprintf(fallback, sizeof(fallback), "%s", table);
-  }
-  snprintf(out, size, "%s", fallback);
-}
-
-// iptables rules, idempotent: check with -C, insert only when missing.
-static void ipt_ensure(char *const check[], char *const add[]) {
-  if (run_quiet(check) == 0)
-    return;
-  if (run_quiet(add) != 0)
-    net_command_failed("iptables");
-}
-
-// Removes a rule when it is there.
-static void ipt_remove(char *const check[], char *const del[]) {
-  if (run_quiet(check) == 0 && run_quiet(del) != 0)
-    net_command_failed("iptables -D");
-}
-
-// The app's 「局域网访问容器」: state/lan exists while it is on.
-static int lan_open(void) {
-  char path[4096];
-  path_in(path, sizeof(path), opt.state, "lan");
-  return access(path, F_OK) == 0;
-}
-
-// Turns forwarding on, again whenever netd turned it off (a hotspot stopping
-// does); only on a change: IPv6's switch walks every interface when written.
-static void forward_on(const struct family *f) {
-  char value[8];
-  if (read_line(f->forward, value, sizeof(value)) < 0 || strcmp(value, "1") != 0)
-    write_file(f->forward, "1");
-}
-
-static void net_base_rules(const struct family *f, int lan) {
-  char *ipt = (char *)f->ipt, *sub = (char *)f->subnet, *gw = (char *)f->gw;
-  forward_on(f);
-  char *m_chk[] = {ipt, "-w", "-t", "nat", "-C", "POSTROUTING", "-s", sub, "-j", "MASQUERADE", NULL};
-  char *m_add[] = {ipt, "-w", "-t", "nat", "-A", "POSTROUTING", "-s", sub, "-j", "MASQUERADE", NULL};
-  ipt_ensure(m_chk, m_add);
-  char *fi_chk[] = {ipt, "-w", "-C", "FORWARD", "-i", NET_BRIDGE, "-j", "ACCEPT", NULL};
-  char *fi_add[] = {ipt, "-w", "-I", "FORWARD", "1", "-i", NET_BRIDGE, "-j", "ACCEPT", NULL};
-  ipt_ensure(fi_chk, fi_add);
-  // Into the container: replies only. With LAN access on, anything routed to
-  // the subnet (hotspot clients, a LAN with a route to it) reaches its services.
-  char *open_chk[] = {ipt, "-w", "-C", "FORWARD", "-o", NET_BRIDGE, "-j", "ACCEPT", NULL};
-  char *open_add[] = {ipt, "-w", "-I", "FORWARD", "1", "-o", NET_BRIDGE, "-j", "ACCEPT", NULL};
-  char *open_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-j", "ACCEPT", NULL};
-  char *est_chk[] = {ipt, "-w", "-C", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "--state", "ESTABLISHED,RELATED",
-                     "-j", "ACCEPT", NULL};
-  char *est_add[] = {ipt, "-w", "-I", "FORWARD", "1", "-o", NET_BRIDGE, "-m", "state", "--state",
-                     "ESTABLISHED,RELATED", "-j", "ACCEPT", NULL};
-  char *est_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "--state", "ESTABLISHED,RELATED",
-                     "-j", "ACCEPT", NULL};
-  // With LAN access off nothing else gets in, whatever netd's chains further on
-  // and the policy would do; disjoint from the rule above, so their order does
-  // not matter when netd's flushes make us insert one of them again.
-  char *new_chk[] = {ipt, "-w", "-C", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
-                     "-j", "DROP", NULL};
-  char *new_add[] = {ipt, "-w", "-I", "FORWARD", "1", "-o", NET_BRIDGE, "-m", "state", "!", "--state",
-                     "ESTABLISHED,RELATED", "-j", "DROP", NULL};
-  char *new_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
-                     "-j", "DROP", NULL};
-  if (lan) {
-    ipt_ensure(open_chk, open_add);
-    ipt_remove(est_chk, est_del);
-    ipt_remove(new_chk, new_del);
-  } else {
-    ipt_ensure(est_chk, est_add);
-    ipt_ensure(new_chk, new_add);
-    ipt_remove(open_chk, open_del);
-  }
-  // Only the container may reach its gateway address, whatever the LAN setting.
-  char *gw_chk[] = {ipt, "-w", "-C", "INPUT", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
-  char *gw_add[] = {ipt, "-w", "-I", "INPUT", "1", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
-  ipt_ensure(gw_chk, gw_add);
-  char *mss_chk[] = {ipt, "-w", "-t", "mangle", "-C", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j",
-                     "TCPMSS", "--clamp-mss-to-pmtu", NULL};
-  char *mss_add[] = {ipt, "-w", "-t", "mangle", "-A", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j",
-                     "TCPMSS", "--clamp-mss-to-pmtu", NULL};
-  ipt_ensure(mss_chk, mss_add);
-}
-
-// Android policy routing. Container packets enter from the bridge, so netd's
-// fwmark rules never match them: one rule selects the app's table for the
-// container's subnet, the other sends the way back through main.
-static void net_policy(const struct family *f) {
-  char *buf = malloc(65536);
-  if (!buf)
-    return;
-  char *ip = (char *)f->ip, *sub = (char *)f->subnet;
-  char *argv[] = {IP_BIN, ip, "rule", NULL};
-  if (capture(argv, buf, 65536) != 0) {
-    free(buf);
-    return;
-  }
-  char table[64], want[80], to[80], from[80];
-  app_table_from(buf, table, sizeof(table));
-  int blocked = table[0] == '!';
-  snprintf(want, sizeof(want), blocked ? "%s" : "lookup %s", blocked ? table + 1 : table);
-  snprintf(to, sizeof(to), "to %s", f->subnet);
-  snprintf(from, sizeof(from), "from %s", f->subnet);
-  int have_to = 0, have_from = 0;
-  char *save = NULL;
-  for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-    if (!strncmp(line, NET_RULE_TO ":", strlen(NET_RULE_TO) + 1) && strstr(line, to) && strstr(line, "lookup main"))
-      have_to = 1;
-    if (table[0] && !strncmp(line, NET_RULE_FROM ":", strlen(NET_RULE_FROM) + 1) && strstr(line, from) &&
-        strstr(line, want))
-      have_from = 1;
-  }
-  free(buf);
-  if (!have_to) {
-    char *del[] = {IP_BIN, ip, "rule", "del", "to", sub, "pref", NET_RULE_TO, NULL};
-    run_quiet(del);
-    char *add[] = {IP_BIN, ip, "rule", "add", "to", sub, "lookup", "main", "pref", NET_RULE_TO, NULL};
-    if (run_quiet(add) != 0)
-      net_command_failed("ip rule add (host to container)");
-  }
-  if (!table[0])
-    return;
-  if (!have_from) {
-    char *del[] = {IP_BIN, ip, "rule", "del", "from", sub, "pref", NET_RULE_FROM, NULL};
-    run_quiet(del);
-    char *lookup[] = {IP_BIN, ip, "rule", "add", "from", sub, "lookup", table, "pref", NET_RULE_FROM, NULL};
-    char *block[] = {IP_BIN, ip, "rule", "add", "from", sub, table + 1, "pref", NET_RULE_FROM, NULL};
-    if (run_quiet(blocked ? block : lookup) != 0)
-      net_command_failed("ip rule add (container WAN)");
-    else if (blocked)
-      say("[net] %sthe app's own traffic is blocked (%s): so is the container's", f->label, table + 1);
-    else
-      say("[net] %scontainer traffic follows the app's table %s", f->label, table);
-  }
-}
-
-// The app keeps its loopback origin: it talks to 127.0.0.1:PORT. dsh web
-// refuses wildcard bind addresses, so the engine keeps binding 127.0.0.1:PORT
-// inside the container netns and this relay bridges the two: it listens in the
-// host netns and, per connection, enters the container netns and connects to
-// the engine's loopback. No host netfilter is involved.
+// Unix bridges --------------------------------------------------------------
+// Keep peer checks in both directions. Guest and app now share the abstract
+// socket namespace: the guest uses the launch name and the app adds ".app".
 static void relay_all(int fd, const char *buf, size_t len) {
   while (len > 0) {
     ssize_t n = write(fd, buf, len);
@@ -1428,10 +1124,10 @@ static int siwc_name_ok(const char *name) {
   return 1;
 }
 
-static socklen_t unix_address(struct sockaddr_un *addr, const char *name, int abstract) {
+static socklen_t unix_address(struct sockaddr_un *addr, const char *name) {
   size_t n = strlen(name);
   addr->sun_family = AF_UNIX;
-  memcpy(addr->sun_path + abstract, name, n);
+  memcpy(addr->sun_path + 1, name, n);
   return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
 
@@ -1443,9 +1139,9 @@ static int same_uid_peer(int fd) {
 
 // Already running as the app in the host netns. Check the listening peer before
 // copying the guest's hello: another UID might bind the name after an app exit.
-static int connect_unix(const char *name, int abstract) {
+static int connect_unix(const char *name) {
   struct sockaddr_un addr = {0};
-  socklen_t len = unix_address(&addr, name, abstract);
+  socklen_t len = unix_address(&addr, name);
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd >= 0 && (connect(fd, (struct sockaddr *)&addr, len) < 0 || !same_uid_peer(fd))) {
     close(fd);
@@ -1454,92 +1150,11 @@ static int connect_unix(const char *name, int abstract) {
   return fd;
 }
 
-static int connect_engine(int netns_fd, int port) {
-  struct sockaddr_in addr = {
-      .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-  if (setns(netns_fd, CLONE_NEWNET) < 0) {
-    say("[net] relay: enter the container netns: %s", strerror(errno));
-    return -1;
-  }
-  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-// The relay's socket on the host's IP:PORT, or -1. Bound by `exec` itself
-// before the engine starts: for --forward, a port someone else holds must
-// fail the launch, not leave the app talking to whoever has it.
-static int relay_listen(const char *ip, int port) {
-  int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (lfd < 0)
-    return -1;
-  int one = 1;
-  setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-  inet_pton(AF_INET, ip, &addr.sin_addr);
-  if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(lfd, 16) < 0) {
-    int saved = errno;
-    close(lfd);
-    errno = saved;
-    return -1;
-  }
-  return lfd;
-}
-
-enum relay_kind { ENGINE_TCP, APP_UNIX, BROWSER_CONTROL, BROWSER_HTTP };
-struct relay_target {
-  enum relay_kind kind;
-  int netns, port, guest_tmp;
-  const char *name;
-};
-
-static void relay_serve(int lfd, struct relay_target target, int alive);
-
-// A container-root control connection owns one browser attempt. Its only input
-// is mkdtemp's six-character suffix inside the guest /tmp pinned at launch.
-// The HTTP handler stays in Node, in its 0700 directory, and keeps checking
-// Host, path and OAuth state. Never parse or log HTTP in the relay.
-static void browser_callback(int control, int guest_tmp) {
-  const char prefix[] = "dsh-siwc-";
-  char dir[sizeof(prefix) + 6] = "dsh-siwc-";
-  char *suffix = dir + sizeof(prefix) - 1;
-  struct timeval timeout = {.tv_sec = 3};
-  if (setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-      recv(control, suffix, 6, MSG_WAITALL) != 6 ||
-      strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6)
-    return;
-  int fd = openat(guest_tmp, dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  struct stat st;
-  if (fd < 0 || fstat(fd, &st) < 0 || st.st_uid != getuid() || (st.st_mode & 077) != 0)
-    return;
-  char path[64];
-  int endpoint = openat(fd, "http", O_PATH | O_NOFOLLOW | O_CLOEXEC);
-  close(fd);
-  if (endpoint < 0 || fstat(endpoint, &st) < 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())
-    return;
-  snprintf(path, sizeof(path), "/proc/self/fd/%d", endpoint);
-  int lfd = relay_listen("127.0.0.1", 0);
-  struct sockaddr_in address;
-  socklen_t len = sizeof(address);
-  if (lfd < 0 || getsockname(lfd, (struct sockaddr *)&address, &len) < 0 ||
-      send(control, &address.sin_port, sizeof(address.sin_port), MSG_NOSIGNAL) != sizeof(address.sin_port))
-    return;
-  relay_serve(lfd, (struct relay_target){.kind = BROWSER_HTTP, .name = path}, control);
-}
-
-// A child of `exec`, in the host netns, until the wrapper dies: then the
-// write end of ALIVE closes. No signal would do: the wrapper turns into the
-// container's root, which may not signal this host-root process, and the
-// kernel checks the parent-death signal the same way.
-static void relay_serve(int lfd, struct relay_target target, int alive) {
+static void relay_serve(int lfd, const char *name, int alive) {
+  char endpoint[80];
+  snprintf(endpoint, sizeof(endpoint), "%s.app", name);
   pid_t server = getpid();
-  // A browser may preconnect before its real GET. Bound concurrent HTTP
-  // connections and let the final response drain when the attempt closes.
-  int http_children = 0;
-  signal(SIGCHLD, target.kind == BROWSER_HTTP ? SIG_DFL : SIG_IGN);
+  signal(SIGCHLD, SIG_IGN);
   struct pollfd pfd[2] = {{.fd = lfd, .events = POLLIN}, {.fd = alive, .events = POLLIN}};
   for (;;) {
     if (poll(pfd, 2, -1) < 0) {
@@ -1557,19 +1172,9 @@ static void relay_serve(int lfd, struct relay_target target, int alive) {
         continue;
       break;
     }
-    // The Unix listener is in the guest netns, but reads credentials in the
-    // host user namespace. Only guest UID 0 maps to this process's app UID.
-    if ((target.kind == APP_UNIX || target.kind == BROWSER_CONTROL) && !same_uid_peer(client)) {
+    if (!same_uid_peer(client)) {
       close(client);
       continue;
-    }
-    if (target.kind == BROWSER_HTTP) {
-      while (waitpid(-1, NULL, WNOHANG) > 0)
-        http_children--;
-      if (http_children >= 8) {
-        close(client);
-        continue;
-      }
     }
     pid_t pid = fork();
     if (pid == 0) {
@@ -1577,212 +1182,15 @@ static void relay_serve(int lfd, struct relay_target target, int alive) {
       close(alive);
       if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != server)
         _exit(EXIT_FAIL);
-      if (target.kind == BROWSER_CONTROL) {
-        browser_callback(client, target.guest_tmp);
-      } else {
-        int upstream = target.kind == ENGINE_TCP ? connect_engine(target.netns, target.port) :
-                       connect_unix(target.name, target.kind == APP_UNIX);
-        if (upstream >= 0)
-          relay_stream(client, upstream);
-      }
+      int upstream = connect_unix(endpoint);
+      if (upstream >= 0)
+        relay_stream(client, upstream);
       _exit(0);
     }
-    if (target.kind == BROWSER_HTTP && pid > 0)
-      http_children++;
     close(client);
   }
   close(lfd);
-  if (target.kind == BROWSER_HTTP) {
-    for (int i = 0; http_children && i < 50; i++) {
-      while (waitpid(-1, NULL, WNOHANG) > 0)
-        http_children--;
-      if (http_children)
-        usleep(20000);
-    }
-  }
 }
-
-// netd's tether rules: a hotspot (or USB/Bluetooth tethering) runs and needs
-// forwarding. Unknown counts as running.
-static int tethering(const struct family *f) {
-  char buf[8192];
-  char *argv[] = {(char *)f->ipt, "-w", "-S", "tetherctrl_FORWARD", NULL};
-  if (capture(argv, buf, sizeof(buf)) != 0)
-    return 1;
-  return strstr(buf, " -i ") || strstr(buf, " -o ");
-}
-
-// The forwarding switch as it was before a container first turned it on, kept
-// in the state dir (a monitor that died leaves it for the next start's cleanup).
-static void forward_remember(const struct family *f) {
-  char path[4096], value = '1';
-  path_in(path, sizeof(path), opt.state, f->orig);
-  if (access(path, F_OK) == 0)
-    return;
-  int fd = open(f->forward, O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    if (read(fd, &value, 1) != 1)
-      value = '1';
-    close(fd);
-  }
-  int out = open_state(f->orig, O_WRONLY | O_CREAT | O_TRUNC);
-  if (out >= 0) {
-    write(out, &value, 1);
-    close(out);
-  }
-}
-
-// Puts the switch back off if it was off, unless tethering needs it now.
-static void forward_restore(const struct family *f) {
-  char path[4096], value = '1';
-  path_in(path, sizeof(path), opt.state, f->orig);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0)
-    return;
-  if (read(fd, &value, 1) != 1)
-    value = '1';
-  close(fd);
-  unlink(path);
-  if (value != '0')
-    return;
-  if (tethering(f)) {
-    say("[net] tethering runs: %sforwarding stays on", f->label);
-    return;
-  }
-  write_file(f->forward, "0");
-}
-
-static void net_cleanup(void) {
-  for (size_t i = 0; i < NET_FAMILY_COUNT; i++) {
-    const struct family *f = &NET_FAMILIES[i];
-    char *ipt = (char *)f->ipt, *ip = (char *)f->ip, *sub = (char *)f->subnet, *gw = (char *)f->gw;
-    char *m_del[] = {ipt, "-w", "-t", "nat", "-D", "POSTROUTING", "-s", sub, "-j", "MASQUERADE", NULL};
-    run_quiet(m_del);
-    char *fi_del[] = {ipt, "-w", "-D", "FORWARD", "-i", NET_BRIDGE, "-j", "ACCEPT", NULL};
-    run_quiet(fi_del);
-    char *fo_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-j", "ACCEPT", NULL};
-    run_quiet(fo_del);
-    char *est_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "--state", "ESTABLISHED,RELATED",
-                       "-j", "ACCEPT", NULL};
-    run_quiet(est_del);
-    char *new_del[] = {ipt, "-w", "-D", "FORWARD", "-o", NET_BRIDGE, "-m", "state", "!", "--state", "ESTABLISHED,RELATED",
-                       "-j", "DROP", NULL};
-    run_quiet(new_del);
-    char *gw_del[] = {ipt, "-w", "-D", "INPUT", "-d", gw, "!", "-i", NET_BRIDGE, "-j", "DROP", NULL};
-    run_quiet(gw_del);
-    char *mss_del[] = {ipt, "-w", "-t", "mangle", "-D", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j",
-                       "TCPMSS", "--clamp-mss-to-pmtu", NULL};
-    run_quiet(mss_del);
-    // Ours only: by the subnet as well as the preference.
-    char *r1[] = {IP_BIN, ip, "rule", "del", "to", sub, "pref", NET_RULE_TO, NULL};
-    run_quiet(r1);
-    char *r2[] = {IP_BIN, ip, "rule", "del", "from", sub, "pref", NET_RULE_FROM, NULL};
-    run_quiet(r2);
-  }
-  // The bridge's IPv6 route is in main, not in the device's table (see net_setup).
-  char *rt6_del[] = {IP_BIN, "-6", "route", "del", NET6_SUBNET, "dev", NET_BRIDGE, "table", "main", NULL};
-  run_quiet(rt6_del);
-  char *v_del[] = {IP_BIN, "link", "del", NET_VETH, NULL};
-  run_quiet(v_del);
-  char *b_del[] = {IP_BIN, "link", "del", NET_BRIDGE, NULL};
-  run_quiet(b_del);
-  for (size_t i = 0; i < NET_FAMILY_COUNT; i++)
-    forward_restore(&NET_FAMILIES[i]);
-}
-
-static void net_reconcile(void);
-
-// Removes the state of a previous run, then builds a fresh bridge and veth.
-// The child is waiting on its `go` pipe, so its netns exists and has no user.
-static int net_setup(pid_t init) {
-  net_cleanup();
-  for (size_t i = 0; i < NET_FAMILY_COUNT; i++)
-    forward_remember(&NET_FAMILIES[i]);
-  char ns[64];
-  snprintf(ns, sizeof(ns), "/proc/%d/ns/net", (int)init);
-  char *br_add[] = {IP_BIN, "link", "add", NET_BRIDGE, "type", "bridge", NULL};
-  if (run_quiet(br_add) != 0) {
-    net_command_failed("ip link add " NET_BRIDGE);
-    return -1;
-  }
-  char gw[64];
-  snprintf(gw, sizeof(gw), NET_GW "/%d", NET_PREFIX);
-  char *br_ip[] = {IP_BIN, "addr", "add", gw, "dev", NET_BRIDGE, NULL};
-  run_quiet(br_ip);
-  // Android puts a device's IPv6 prefix routes in a table of its own
-  // (accept_ra_rt_table), which the host-to-container rule does not look up:
-  // the route goes to main by hand, once the bridge is up (IPv6 refuses a
-  // route through a device that is down).
-  char gw6[64];
-  snprintf(gw6, sizeof(gw6), NET6_GW "/%d", NET6_PREFIX);
-  char *br_ip6[] = {IP_BIN, "-6", "addr", "add", gw6, "dev", NET_BRIDGE, "nodad", "noprefixroute", NULL};
-  if (run_quiet(br_ip6) != 0)
-    net_command_failed("ip -6 addr add " NET6_GW);
-  char *br_up[] = {IP_BIN, "link", "set", NET_BRIDGE, "up", NULL};
-  run_quiet(br_up);
-  char *br_rt6[] = {IP_BIN, "-6", "route", "add", NET6_SUBNET, "dev", NET_BRIDGE, "table", "main", NULL};
-  if (run_quiet(br_rt6) != 0)
-    net_command_failed("ip -6 route add " NET6_SUBNET);
-  char *veth[] = {IP_BIN, "link", "add", NET_VETH, "type", "veth", "peer", "name", NET_PEER, "netns", ns, NULL};
-  if (run_quiet(veth) != 0) {
-    net_command_failed("ip link add " NET_VETH);
-    return -1;
-  }
-  char *master[] = {IP_BIN, "link", "set", NET_VETH, "master", NET_BRIDGE, NULL};
-  run_quiet(master);
-  char *vup[] = {IP_BIN, "link", "set", NET_VETH, "up", NULL};
-  run_quiet(vup);
-  run_quiet(br_up);
-  net_reconcile();
-  say("[net] " NET_BRIDGE " " NET_GW "/%d " NET6_GW "/%d <-> " NET_VETH ", netns of %d", NET_PREFIX, NET6_PREFIX,
-      (int)init);
-  return 0;
-}
-
-static void net_reconcile(void) {
-  if (!opt.net)
-    return;
-  int lan = lan_open();
-  static int shown = -1;
-  if (shown != lan) {
-    if (shown != -1 || lan)
-      say("[net] LAN access to the container %s", lan ? "on" : "off");
-    shown = lan;
-  }
-  for (size_t i = 0; i < NET_FAMILY_COUNT; i++) {
-    net_base_rules(&NET_FAMILIES[i], lan);
-    net_policy(&NET_FAMILIES[i]);
-  }
-}
-
-// Runs as PID 1 inside the container after pivot_root: the peer is already in
-// this netns, the container's own iproute2 configures it, then systemd starts.
-static void child_network(void) {
-  const char *ipbin = access("/usr/sbin/ip", X_OK) == 0 ? "/usr/sbin/ip" : "/sbin/ip";
-  char *down[] = {(char *)ipbin, "link", "set", NET_PEER, "down", NULL};
-  run_quiet(down);
-  char *rename[] = {(char *)ipbin, "link", "set", NET_PEER, "name", "eth0", NULL};
-  if (run_quiet(rename) != 0) {
-    say("[net] child: no %s; the container has no network", NET_PEER);
-    return;
-  }
-  char *up[] = {(char *)ipbin, "link", "set", "eth0", "up", NULL};
-  run_quiet(up);
-  char *addr[] = {(char *)ipbin, "addr", "add", NET_IP "/16", "dev", "eth0", NULL};
-  if (run_quiet(addr) != 0)
-    say("[net] child: cannot address eth0");
-  char *route[] = {(char *)ipbin, "route", "add", "default", "via", NET_GW, NULL};
-  if (run_quiet(route) != 0)
-    say("[net] child: cannot add the default route");
-  char *addr6[] = {(char *)ipbin, "-6", "addr", "add", NET6_IP "/64", "dev", "eth0", "nodad", NULL};
-  char *route6[] = {(char *)ipbin, "-6", "route", "add", "default", "via", NET6_GW, "dev", "eth0", NULL};
-  if (run_quiet(addr6) != 0 || run_quiet(route6) != 0)
-    say("[net] child: no IPv6 on eth0");
-  char *lo[] = {(char *)ipbin, "link", "set", "lo", "up", NULL};
-  run_quiet(lo);
-  say("[net] child: eth0 " NET_IP "/16 via " NET_GW ", " NET6_IP "/64 via " NET6_GW);
-}
-
 
 // What uninstalling the app (or clearing its storage) deletes, from several
 // corners of its data: once one is gone, the files under the container are
@@ -1830,7 +1238,6 @@ static void monitor(pid_t init, int master) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     if (!exited && !killed && now.tv_sec >= next_check) {
       next_check = now.tv_sec + 2;
-      net_reconcile();
       const char *gone = sentinel_gone();
       if (gone) {
         killed = 1;
@@ -1878,7 +1285,6 @@ static void monitor(pid_t init, int master) {
     if (master < 0 || pfd.revents)
       usleep(500000);
   }
-  net_cleanup();
   char dir[4096], path[4096];
   cg_dir(dir, sizeof(dir), NULL);
   cg_remove(dir);
@@ -1917,7 +1323,6 @@ static int cmd_start(void) {
     printf("running %d\n", running);
     return 0;
   }
-  opt.net = 1;
   ksu_guard();
 
   int ready[2];
@@ -2016,8 +1421,6 @@ static pid_t spawn(int *console_sock) {
   size_t stack_size = 1 << 20;
   char *stack = malloc(stack_size);
   int clone_flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD;
-  if (opt.net)
-    clone_flags |= CLONE_NEWNET;
   pid_t init_pid = clone(container_main, stack + stack_size, clone_flags, &cp);
   if (init_pid < 0)
     die("clone: %s", strerror(errno));
@@ -2036,8 +1439,6 @@ static pid_t spawn(int *console_sock) {
   char path[64];
   snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", init_pid);
   write_file(path, "0");
-  if (opt.net && net_setup(init_pid) < 0)
-    say("[net] host side failed; the container has no network");
   write(go[1], "g", 1);
   close(go[1]);
 
@@ -2049,8 +1450,6 @@ static pid_t spawn(int *console_sock) {
     msg[n] = 0;
     waitpid(init_pid, NULL, 0);
     cg_remove(dir);
-    if (opt.net)
-      net_cleanup();
     die("%s", msg);
   }
   *console_sock = console[0];
@@ -2129,22 +1528,16 @@ static unsigned mapped_root(pid_t pid, const char *map) {
 
 // Reserve the per-launch name before starting the guest. The wrapper keeps
 // the bound fd (CLOEXEC) for the whole run, including if the listener dies.
-static void unix_relay(pid_t init, int guest_net, const int alive[2], const char *name, int guest_tmp) {
+static void unix_relay(pid_t init, const int alive[2], const char *name) {
   uid_t uid = mapped_root(init, "uid_map");
   gid_t gid = mapped_root(init, "gid_map");
   if (uid == (uid_t)-1 || gid == (gid_t)-1 || uid == 0 || gid == 0)
     die("Unix relay: cannot identify the app from container init");
-  int host_net = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-  if (host_net < 0 || setns(guest_net, CLONE_NEWNET) < 0)
-    die("Unix relay: enter container netns: %s", strerror(errno));
   struct sockaddr_un addr = {0};
-  socklen_t len = unix_address(&addr, name, 1);
+  socklen_t len = unix_address(&addr, name);
   int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, len) < 0)
     die("Unix relay: bind container socket: %s", strerror(errno));
-  if (setns(host_net, CLONE_NEWNET) < 0)
-    die("Unix relay: return to host netns: %s", strerror(errno));
-  close(host_net);
 
   int ready[2];
   if (pipe2(ready, O_CLOEXEC) < 0)
@@ -2153,7 +1546,6 @@ static void unix_relay(pid_t init, int guest_net, const int alive[2], const char
   if (pid < 0)
     die("Unix relay: fork: %s", strerror(errno));
   if (pid == 0) {
-    close(guest_net);
     close(alive[1]);
     close(ready[0]);
     if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0)
@@ -2163,8 +1555,7 @@ static void unix_relay(pid_t init, int guest_net, const int alive[2], const char
     if (write(ready[1], "1", 1) != 1)
       _exit(EXIT_FAIL);
     close(ready[1]);
-    relay_serve(lfd, (struct relay_target){.kind = guest_tmp >= 0 ? BROWSER_CONTROL : APP_UNIX,
-                                          .name = name, .guest_tmp = guest_tmp}, alive[0]);
+    relay_serve(lfd, name, alive[0]);
     _exit(0);
   }
   close(ready[1]);
@@ -2200,43 +1591,13 @@ static int cmd_exec(void) {
   // (CLOEXEC keeps it from the guest command) and closes when we exit,
   // however we exit.
   int alive[2] = {-1, -1};
-  if (opt.forward || opt.phone_socket || opt.siwc_socket) {
+  if (opt.phone_socket || opt.siwc_socket) {
     if (pipe2(alive, O_CLOEXEC) < 0)
       die("relay: pipe: %s", strerror(errno));
-    char nsp[64];
-    snprintf(nsp, sizeof(nsp), "/proc/%d/ns/net", (int)init);
-    int netns = open(nsp, O_RDONLY | O_CLOEXEC);
-    if (netns < 0)
-      die("relay: open %s: %s", nsp, strerror(errno));
-    if (opt.forward) {
-      int lfd = relay_listen("127.0.0.1", opt.forward);
-      if (lfd < 0)
-        die("relay: cannot listen on 127.0.0.1:%d: %s", opt.forward, strerror(errno));
-      say("[net] forwarding 127.0.0.1:%d into the container", opt.forward);
-      pid_t relay = fork();
-      if (relay < 0)
-        die("relay: fork: %s", strerror(errno));
-      if (relay == 0) {
-        close(alive[1]);
-        relay_serve(lfd, (struct relay_target){.kind = ENGINE_TCP, .netns = netns, .port = opt.forward}, alive[0]);
-        _exit(0);
-      }
-      close(lfd);
-    }
     if (opt.phone_socket)
-      unix_relay(init, netns, alive, opt.phone_socket, -1);
-    if (opt.siwc_socket) {
-      unix_relay(init, netns, alive, opt.siwc_socket, -1);
-      char path[64], browser[80];
-      snprintf(path, sizeof(path), "/proc/%d/root/tmp", (int)init);
-      int tmp = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-      if (tmp < 0)
-        die("SIWC callback: open container tmp: %s", strerror(errno));
-      snprintf(browser, sizeof(browser), "%s.browser", opt.siwc_socket);
-      unix_relay(init, netns, alive, browser, tmp);
-      close(tmp);
-    }
-    close(netns);
+      unix_relay(init, alive, opt.phone_socket);
+    if (opt.siwc_socket)
+      unix_relay(init, alive, opt.siwc_socket);
     close(alive[0]);
   }
 
@@ -2246,16 +1607,16 @@ static int cmd_exec(void) {
   if (ngroups < 0 || setgroups(ngroups, groups) < 0)
     die("supplementary groups of %d: %s", init, strerror(errno));
 
-  const char *kinds[] = {"user", "net", "mnt", "pid", "uts", "ipc", "cgroup"};
-  int fds[7];
-  for (int i = 0; i < 7; i++) {
+  const char *kinds[] = {"user", "mnt", "pid", "uts", "ipc", "cgroup"};
+  int fds[6];
+  for (int i = 0; i < 6; i++) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/ns/%s", init, kinds[i]);
     if ((fds[i] = open(path, O_RDONLY | O_CLOEXEC)) < 0)
       die("open %s: %s", path, strerror(errno));
   }
   // User first: the others belong to it, and we hold its capabilities after.
-  for (int i = 0; i < 7; i++)
+  for (int i = 0; i < 6; i++)
     if (setns(fds[i], 0) < 0)
       die("enter %s namespace: %s", kinds[i], strerror(errno));
   if (setresgid(0, 0, 0) < 0 || setresuid(0, 0, 0) < 0)
@@ -2490,10 +1851,6 @@ int main(int argc, char **argv) {
       opt.argv = argv + i + 1;
       break;
     }
-    if (!strcmp(a, "--net")) {
-      opt.net = 1;
-      continue;
-    }
     if (!v)
       die("%s needs a value", a);
     i++;
@@ -2524,12 +1881,7 @@ int main(int argc, char **argv) {
       opt.storage_size = number(v, "storage size");
     else if (!strcmp(a, "--timeout"))
       opt.timeout = number(v, "timeout");
-    else if (!strcmp(a, "--forward")) {
-      unsigned long f = number(v, "forward port");
-      if (!f || f > 65535)
-        die("bad forward port: %s", v);
-      opt.forward = (int)f;
-    } else if (!strcmp(a, "--phone-socket")) {
+    else if (!strcmp(a, "--phone-socket")) {
       if (!phone_name_ok(v))
         die("bad phone socket name");
       opt.phone_socket = v;

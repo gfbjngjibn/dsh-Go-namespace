@@ -322,7 +322,7 @@ class _ThemeStudioColorsSheetState extends State<ThemeStudioColorsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final english = AppLocale.isEnglish;
+    final english = AppLocale.usesEnglishFallback;
     final theme = Theme.of(context);
     final known = {
       for (final (_, _, tokens) in _colorGroups)
@@ -335,7 +335,26 @@ class _ThemeStudioColorsSheetState extends State<ThemeStudioColorsSheet> {
     ];
     return Column(
       children: [
-        SheetHeader(english ? 'All Colors' : '全部颜色'),
+        ListenableBuilder(
+          listenable: widget.controller,
+          builder: (context, _) {
+            final overrides = _dark ? widget.controller.pack.palette.dark : widget.controller.pack.palette.light;
+            final hasAny = ThemeColorOverrides.tokenKeys.any((k) => overrides[k] != null);
+            return SheetHeader(
+              english ? 'All Colors' : '全部颜色',
+              actions: [
+                SheetIconButton(
+                  key: const ValueKey('theme-colors-clear-mode'),
+                  icon: AppIcons.clearAll,
+                  tooltip: english
+                      ? 'Reset all ${_dark ? 'dark' : 'light'} overrides'
+                      : '清空当前${_dark ? '深色' : '浅色'}自定义',
+                  onPressed: hasAny ? () => widget.controller.clearColorOverrides(dark: _dark) : null,
+                ),
+              ],
+            );
+          },
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: SegmentedPill<bool>(
@@ -425,7 +444,7 @@ class _ColorRow extends StatelessWidget {
         children: [
           Semantics(
             button: true,
-            label: AppLocale.isEnglish ? 'Pick $name' : '选择$name',
+            label: AppLocale.usesEnglishFallback ? 'Pick $name' : '选择$name',
             child: InkResponse(
               key: ValueKey('theme-color-swatch-$id'),
               radius: 22,
@@ -480,7 +499,7 @@ class _ColorRow extends StatelessWidget {
                 ? null
                 : IconButton(
                     key: ValueKey('theme-color-clear-$id'),
-                    tooltip: AppLocale.isEnglish ? 'Follow the default' : '恢复默认',
+                    tooltip: AppLocale.usesEnglishFallback ? 'Follow the default' : '恢复默认',
                     icon: Icon(AppIcons.clear, size: 18, color: scheme.onSurfaceVariant),
                     onPressed: () => onChanged(null),
                   ),
@@ -516,7 +535,7 @@ class _ColorPickerState extends State<_ColorPicker> {
 
   @override
   Widget build(BuildContext context) {
-    final english = AppLocale.isEnglish;
+    final english = AppLocale.usesEnglishFallback;
     final theme = Theme.of(context);
     final color = _color.toColor(alpha: _alpha);
     final ink = ThemeData.estimateBrightnessForColor(color) == Brightness.dark && _alpha > 0.5

@@ -71,6 +71,22 @@ build_system() {
   chmod 0755 "$jni/libdshns.so"
   file -b "$jni/libdshns.so" | grep -q "$elf_name" || die "ABI mismatch: libdshns.so: $(file -b "$jni/libdshns.so")"
 
+  # Ship separately from the one-time Ubuntu image so existing installs get
+  # the same network helpers. Ubuntu Resolute arm64, unmodified passt (GPL-2+).
+  local deb=passt_0.0~git20260120.386b5f5-1ubuntu0.1_arm64.deb
+  local pool=pool/universe/p/passt
+  local pin=3be956206f814ab7c56a774c9c51a1d6f6adb3a2eb05d65eb4f3fa1748543f1b
+  fetch "https://ports.ubuntu.com/ubuntu-ports/$pool/$deb" "$CACHE/passt/$deb" "$pin" \
+      "https://mirrors.ustc.edu.cn/ubuntu-ports/$pool/$deb"
+  dpkg-deb -x "$CACHE/passt/$deb" "$work/passt"
+  mkdir -p "$assets/system-net" "$assets/licenses"
+  cp "$work/passt/usr/bin/pasta" "$HERE"/container/network/* "$assets/system-net/"
+  {
+    echo "pasta from $deb (sha256 $pin)"
+    echo "Source: https://launchpad.net/ubuntu/+source/passt/0.0~git20260120.386b5f5-1ubuntu0.1"
+    cat "$work/passt/usr/share/doc/passt/copyright" /usr/share/common-licenses/GPL-2
+  } > "$assets/licenses/pasta.txt"
+
   local image
   image="$(lxc_image "$ubuntu_arch")"
   system_debs "$ubuntu_arch" "$image" > "$work/system-debs.txt"

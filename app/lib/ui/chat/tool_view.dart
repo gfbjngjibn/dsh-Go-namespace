@@ -9,6 +9,7 @@ import 'dsh_ui/dsh_ui_plugin.dart';
 import '../../state/sessions_state.dart' show localWorkspaceDir;
 import 'render/code_block.dart' show languageForPath;
 import 'render/diff_view.dart';
+import 'widgets/peer_message.dart' show peerName;
 
 /// 插件工具的原生卡片(结果 meta 里的 `dsh-go/view`,见
 /// `docs/design/native-plugins-views.md` §8):null = 没有;
@@ -87,6 +88,11 @@ List<QuestionReply> _parseQuestionReplies(ToolChatItem item) {
 bool hasToolCard(ToolChatItem item) =>
     toolCardParse(item) is DshUiParsed || toolMedia(item) != null || toolQuestionReplies(item).isNotEmpty;
 
+/// A call to another agent on this host; one that waits for the person's yes is
+/// an ordinary row, because its approval hangs there.
+bool isPeerTool(ToolChatItem item) =>
+    item.name.startsWith('peers') && item.name != 'peers_work' && item.pendingApproval == null;
+
 /// 带原生卡片的工具调用,卡片画在哪(`ToolCallRow.card`)。
 enum ToolCardPlacement {
   /// 工具行里:卡片默认展开,参数和结果收在卡片下的「详情」里。
@@ -103,6 +109,11 @@ enum ToolCardPlacement {
 /// 模型随后带 `danger-full-access` 重试并触发审批。这次失败不是用户的错,
 /// 工具行要把它显示成中性的"需要授权",而不是红色错误。
 const _sandboxUnavailableMarker = 'no sandbox backend is usable';
+
+// DSH 0.3 keeps what grep / glob found when ripgrep could not read part of the
+// tree, and ends the result with this note; the presentation meta does not
+// carry the flag, so the text is the only signal.
+const _partialSearchMarker = '(Incomplete result: ripgrep reported an error for part of this search';
 
 /// 一次工具调用的展示视图:动词、摘要、命令、diff、read 窗口……
 ///
@@ -121,20 +132,25 @@ class ToolView {
   /// 建视图,只读 [command],不该每次把 write 的整份内容解析一遍。
   late final Map<String, Object?>? args = _decode(item.arguments);
 
+  /// 解析后的 JSON 对象结果(非 JSON 对象时为 null)。
+  late final Map<String, Object?>? resultJson = _decode(item.resultText);
+
   String get name => item.name;
+  String get canonicalName => ToolGlyphs.canonicalName(name);
 
   /// 输入没变就复用(结果片段、meta 来自事件对象,身份稳定)。
   bool matches(ToolChatItem other) => _locale == AppLocale.current && sameInput(item, other);
 
   static bool sameInput(ToolChatItem item, ToolChatItem other) =>
-      other.callId == item.callId &&
-      other.name == item.name &&
-      other.status == item.status &&
-      other.arguments == item.arguments &&
-      identical(other.resultParts, item.resultParts) &&
-      identical(other.meta, item.meta) &&
-      other.failure == item.failure &&
-      other.pendingApproval?.eventId == item.pendingApproval?.eventId;
+      identical(item, other) ||
+      (other.callId == item.callId &&
+          other.name == item.name &&
+          other.status == item.status &&
+          other.arguments == item.arguments &&
+          identical(other.resultParts, item.resultParts) &&
+          identical(other.meta, item.meta) &&
+          other.failure == item.failure &&
+          other.pendingApproval?.eventId == item.pendingApproval?.eventId);
 
   static Map<String, Object?>? _decode(String raw) {
     // An object's JSON ends in `}`. Arguments still streaming mostly don't:
@@ -148,26 +164,39 @@ class ToolView {
     }
   }
 
+  static final _argPatterns = <String, RegExp>{};
+  static final _escape = RegExp(r'\\(u[0-9a-fA-F]{4}|.)');
+  static final _whitespace = RegExp(r'\s+');
+  static final _httpScheme = RegExp(r'^https?://');
+  static final _numberedLine = RegExp(r'^(\d+): ?(.*)$');
+  static const _maxSummaryInput = 512;
+
   /// 读一个字符串参数;JSON 还没流完时从半截原文里尽量抠出来。
   String? arg(String key) {
     final value = args?[key];
     if (value is String) return value;
     if (args != null) return null;
-    final match = RegExp('"${RegExp.escape(key)}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)').firstMatch(item.arguments);
+    final pos = item.arguments.indexOf('"$key"');
+    if (pos < 0) return null;
+    final pattern = _argPatterns[key] ??= RegExp('"${RegExp.escape(key)}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)');
+    final match = pattern.matchAsPrefix(item.arguments, pos) ?? pattern.allMatches(item.arguments, pos).firstOrNull;
     if (match == null) return null;
     return _unescape(match.group(1)!);
   }
 
-  static String _unescape(String s) => s.replaceAllMapped(RegExp(r'\\(u[0-9a-fA-F]{4}|.)'), (m) {
-    final e = m.group(1)!;
-    return switch (e[0]) {
-      'n' => '\n',
-      't' => '\t',
-      'r' => '',
-      'u' when e.length == 5 => String.fromCharCode(int.parse(e.substring(1), radix: 16)),
-      _ => e,
-    };
-  });
+  static String _unescape(String s) {
+    if (!s.contains(r'\')) return s;
+    return s.replaceAllMapped(_escape, (m) {
+      final e = m.group(1)!;
+      return switch (e[0]) {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '',
+        'u' when e.length == 5 => String.fromCharCode(int.parse(e.substring(1), radix: 16)),
+        _ => e,
+      };
+    });
+  }
 
   bool get isTerminal => const {'bash', 'pwsh', 'job_output'}.contains(name);
 
@@ -182,6 +211,22 @@ class ToolView {
       ((item.resultText.contains(_sandboxUnavailableMarker)) ||
           (item.failure?.reason?.contains(_sandboxUnavailableMarker) ?? false));
 
+  /// grep / glob 成功了,但有些地方读不了,结果不全(见 [_partialSearchMarker])。
+  late final bool searchIncomplete =
+      (name == 'grep' || name == 'glob') &&
+      item.status == ToolStatus.succeeded &&
+      item.resultText.contains(_partialSearchMarker);
+
+  /// The result as shown: an incomplete search without the engine's English
+  /// note for the model (the row says it in the person's words), keeping
+  /// ripgrep's own lines about what it could not read.
+  String get shownResultText {
+    if (!searchIncomplete) return item.resultText;
+    final at = item.resultText.indexOf(_partialSearchMarker);
+    final end = item.resultText.indexOf(')', at);
+    return (item.resultText.substring(0, at) + (end < 0 ? '' : item.resultText.substring(end + 1))).trimRight();
+  }
+
   /// 工具行的动词("运行"、"读取"……)。
   String get verb {
     if (name == 'str_replace_editor') {
@@ -191,9 +236,37 @@ class ToolView {
         _ => appL10n.commonEdit,
       };
     }
+    if (name == 'peers_send') {
+      if (arg('cancel') != null) return appL10n.peersWithdraw;
+      if (arg('reply_to') != null) return appL10n.peersReply;
+      final to = arg('to');
+      if (to != null) {
+        final who = peerName(to);
+        return args?['expect_reply'] == false ? appL10n.peersTell(who) : appL10n.peersAsk(who);
+      }
+    }
+    if (name == 'peers_work') {
+      return switch (args ?? const {}) {
+        {'title': String _} => appL10n.peersWorkOpen,
+        {'done': _} => appL10n.peersWorkDone,
+        {'ask': _} => appL10n.peersWorkAsk,
+        {'drop': _} => appL10n.peersWorkDrop,
+        {'take': _} => appL10n.peersWorkTake,
+        {'add': _} => appL10n.peersWorkAdd,
+        {'step': _} => appL10n.peersWorkStep,
+        _ => appL10n.peersWorkLook,
+      };
+    }
     if (name.isEmpty) return appL10n.activityToolCall;
     return ToolGlyphs.labelFor(name);
   }
+
+  /// Another agent this call is about, as an address or a name.
+  String? get peer => switch (name) {
+    'peers_send' => arg('to'),
+    'peers_read' => arg('from'),
+    _ => null,
+  };
 
   /// read / write / edit / str_replace_editor:详情里只列路径,不摊开参数。
   bool get isFileTool => const {'read', 'write', 'edit', 'str_replace_editor', 'read_image'}.contains(name);
@@ -240,8 +313,21 @@ class ToolView {
   };
 
   String _summary() {
-    String oneLine(String s) => s.trim().replaceAll(RegExp(r'\s+'), ' ');
-    switch (name) {
+    String oneLine(String s) {
+      final trimmed = s.trimLeft();
+      if (trimmed.isEmpty) return '';
+      var end = trimmed.length;
+      if (end > _maxSummaryInput) {
+        end = _maxSummaryInput;
+        if ((trimmed.codeUnitAt(end - 1) & 0xFC00) == 0xD800) end--;
+      }
+      final truncated = end < trimmed.length;
+      final prefix = truncated ? trimmed.substring(0, end) : trimmed;
+      final normalized = prefix.trimRight().replaceAll(_whitespace, ' ');
+      return truncated ? '$normalized…' : normalized;
+    }
+
+    switch (canonicalName) {
       case 'bash' || 'pwsh':
         return oneLine(arg('command') ?? arg('description') ?? '');
       // present: `files: [{path, description?}]` (the declared deliverables).
@@ -260,7 +346,7 @@ class ToolView {
       case 'glob':
         return arg('pattern') ?? '';
       case 'web_fetch':
-        return (arg('url') ?? '').replaceFirst(RegExp(r'^https?://'), '');
+        return (arg('url') ?? '').replaceFirst(_httpScheme, '');
       case 'web_search':
         return arg('query') ?? '';
       case 'todo_write':
@@ -281,6 +367,49 @@ class ToolView {
         return oneLine(arg('description') ?? arg('prompt') ?? '');
       case 'skill':
         return arg('name') ?? arg('skill') ?? '';
+      case 'peers_send':
+        return oneLine(arg('message') ?? '');
+      case 'peers_read':
+        return arg('from') == null ? '' : peerName(arg('from')!);
+      case 'peers' || 'peers_wait':
+        return '';
+      case 'peers_work':
+        final titles = switch (args?['add']) {
+          final List<Object?> list => [for (final task in list.whereType<Map<Object?, Object?>>()) ?task['title']],
+          {'title': final Object title} => [title],
+          _ => const <Object>[],
+        };
+        return headlineOf(arg('title') ?? arg('done') ?? arg('ask') ?? arg('drop') ?? titles.join(' · '));
+      case 'hive_look':
+        return _hiveLookSummary();
+      case 'hive_start':
+        return _hiveStartSummary(oneLine);
+      case 'hive_say':
+        return _hiveSaySummary(oneLine);
+      case 'hive_answer':
+        return _hiveAnswerSummary(oneLine);
+      case 'hive_stop':
+        return _jsonText(resultJson, 'title') ?? '';
+      case 'hive_invite':
+        return _hiveInviteSummary();
+      case 'hive_kick':
+        return _hiveKickSummary();
+      case 'hive_member_config':
+        return _hiveMemberConfigSummary();
+      case 'hive_task':
+        return _hiveTaskSummary(oneLine);
+      case 'hive_delete':
+        return _jsonText(resultJson, 'title') ?? '';
+      case 'remember' || 'recall' || 'forget':
+        return oneLine(arg('content') ?? arg('text') ?? arg('query') ?? arg('summary') ?? arg('topic') ?? '');
+      case 'reminder':
+        return oneLine(arg('title') ?? arg('text') ?? arg('message') ?? '');
+      case 'map_open':
+        return oneLine(arg('address') ?? arg('query') ?? arg('place') ?? arg('name') ?? arg('destination') ?? '');
+      case 'photo_view':
+        return oneLine(arg('question') ?? arg('query') ?? arg('label') ?? '');
+      case final other when other.startsWith('photos_'):
+        return oneLine(arg('query') ?? arg('label') ?? '');
     }
     for (final key in const [
       'command',
@@ -305,6 +434,182 @@ class ToolView {
     return '';
   }
 
+  static String? _jsonText(Map<String, Object?>? map, String key) {
+    final value = map?[key];
+    return value is String && value.trim().isNotEmpty ? value.trim() : null;
+  }
+
+  static Map<String, Object?>? _asMap(Object? value) =>
+      value is Map ? value.map((k, v) => MapEntry('$k', v)) : null;
+
+  static String _shortModel(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final slash = trimmed.lastIndexOf('/');
+    return slash >= 0 && slash + 1 < trimmed.length ? trimmed.substring(slash + 1) : trimmed;
+  }
+
+  static String _folderTail(String path) =>
+      path.split(RegExp(r'[/\\]')).where((part) => part.isNotEmpty).lastOrNull ?? path;
+
+  static String _effortWord(String raw) => switch (raw.trim().toLowerCase()) {
+    'off' || 'none' => appL10n.botsEffortOff,
+    'minimal' => appL10n.botsEffortMinimal,
+    'low' => appL10n.botsEffortLow,
+    'medium' => appL10n.botsEffortMedium,
+    'high' => appL10n.botsEffortHigh,
+    'max' || 'xhigh' => appL10n.botsEffortMax,
+    _ => raw.trim(),
+  };
+
+  static String _modeWord(String raw) => switch (raw.trim()) {
+    'bypassPermissions' || 'full-access' || 'danger-full-access' || 'yolo' => appL10n.hiveModeBypass,
+    'acceptEdits' || 'accept-edits' || 'auto' => appL10n.hiveModeAuto,
+    'plan' => appL10n.hiveModePlan,
+    'read-only' => appL10n.hiveModeReadOnly,
+    _ => appL10n.hiveModeAsk,
+  };
+
+  static bool _isResetDefault(Object? value) =>
+      value == null || (value is String && (value.trim().isEmpty || value.trim().toLowerCase() == 'default'));
+
+  static String _memberDisplay(Object? raw) {
+    if (raw is String && raw.trim().isNotEmpty) return raw.trim();
+    final map = _asMap(raw);
+    if (map == null) return '';
+    final name = _jsonText(map, 'name') ?? _jsonText(map, 'agent') ?? '';
+    if (name.isEmpty) return '';
+    final model = _jsonText(map, 'model');
+    final effort = _jsonText(map, 'effort');
+    final extras = [
+      if (model != null) _shortModel(model),
+      if (effort != null) _effortWord(effort),
+    ];
+    return extras.isEmpty ? name : '$name (${extras.join(' · ')})';
+  }
+
+  String _hiveLookSummary() {
+    final title = _jsonText(resultJson, 'title');
+    if (title != null) return title;
+    final devices = resultJson?['devices'];
+    final rooms = resultJson?['rooms'];
+    if (devices is List || rooms is List) {
+      final deviceCount = devices is List ? devices.length : 0;
+      final roomCount = resultJson?['totalRooms'] is int
+          ? resultJson!['totalRooms']! as int
+          : (rooms is List ? rooms.length : 0);
+      return appL10n.companionToolHiveLookCounts(deviceCount, roomCount);
+    }
+    return '';
+  }
+
+  String _hiveStartSummary(String Function(String) oneLine) {
+    final title = _jsonText(resultJson, 'title') ?? _jsonText(args, 'title') ?? headlineOf(arg('job') ?? '');
+    final rawMembers = resultJson?['members'] ?? resultJson?['agents'] ?? args?['members'] ?? args?['agents'];
+    final names = <String>[
+      if (rawMembers is List)
+        for (final entry in rawMembers)
+          if (_memberDisplay(entry) case final label when label.isNotEmpty) label,
+    ];
+    final cleanTitle = oneLine(title);
+    if (cleanTitle.isNotEmpty && names.isNotEmpty) {
+      final list = names.length > 3 ? '${names.take(3).join('、')}…' : names.join('、');
+      return '$cleanTitle · $list';
+    }
+    if (cleanTitle.isNotEmpty) return cleanTitle;
+    return names.join('、');
+  }
+
+  String _hiveSaySummary(String Function(String) oneLine) {
+    final to = _jsonText(resultJson, 'to') ?? _jsonText(args, 'to');
+    final text = oneLine(arg('text') ?? '');
+    final title = _jsonText(resultJson, 'title');
+    if (to != null && text.isNotEmpty) return '@$to $text';
+    if (text.isNotEmpty) return title != null ? '$title · $text' : text;
+    return title ?? '';
+  }
+
+  String _hiveAnswerSummary(String Function(String) oneLine) {
+    final text = oneLine(arg('text') ?? '');
+    final taskTitle = _jsonText(resultJson, 'taskTitle');
+    if (taskTitle != null && text.isNotEmpty) return '$taskTitle · $text';
+    if (text.isNotEmpty) return text;
+    return taskTitle ?? _jsonText(resultJson, 'title') ?? '';
+  }
+
+  String _hiveInviteSummary() {
+    final raw = resultJson?['added'] ?? args?['members'] ?? args?['agents'];
+    final members = <String>[
+      if (raw is List)
+        for (final entry in raw)
+          if (_memberDisplay(entry) case final label when label.isNotEmpty) label,
+    ];
+    final title = _jsonText(resultJson, 'title');
+    final joined = members.join('、');
+    if (title != null && joined.isNotEmpty) return '$title · $joined';
+    return joined.isNotEmpty ? joined : (title ?? '');
+  }
+
+  String _hiveKickSummary() {
+    final removed = _asMap(resultJson?['removed']);
+    final member =
+        _jsonText(removed, 'name') ??
+        _jsonText(resultJson, 'member') ??
+        _jsonText(args, 'member');
+    final title = _jsonText(resultJson, 'title');
+    return [?title, ?member].join(' · ');
+  }
+
+  String _hiveMemberConfigSummary() {
+    final current = _asMap(resultJson?['current']);
+    final member =
+        _jsonText(resultJson, 'member') ??
+        _jsonText(current, 'name') ??
+        _jsonText(args, 'member');
+    final changes = _asMap(resultJson?['changes']) ?? args;
+    final parts = <String>[];
+    if (changes != null) {
+      if (changes.containsKey('name')) {
+        final next = changes['name'];
+        parts.add(_isResetDefault(next) ? appL10n.companionToolBadgeDefault : '$next'.trim());
+      }
+      if (changes.containsKey('model')) {
+        final next = changes['model'];
+        parts.add(_isResetDefault(next) ? appL10n.companionToolBadgeDefault : _shortModel('$next'));
+      }
+      if (changes.containsKey('effort')) {
+        final next = changes['effort'];
+        parts.add(_isResetDefault(next) ? appL10n.companionToolBadgeDefault : _effortWord('$next'));
+      }
+      if (changes.containsKey('cwd')) {
+        final next = changes['cwd'];
+        parts.add(_isResetDefault(next) ? appL10n.roomMemberCwdFollowRoom : _folderTail('$next'));
+      }
+      if (changes.containsKey('mode')) {
+        final next = changes['mode'];
+        parts.add(_isResetDefault(next) ? appL10n.companionToolBadgeDefault : _modeWord('$next'));
+      }
+      if (changes['reset'] == true || resultJson?['reset'] == true) {
+        parts.add(appL10n.companionToolBadgeResetSession);
+      }
+    }
+    if (member != null && parts.isNotEmpty) return '$member · ${parts.join(' · ')}';
+    if (parts.isNotEmpty) return parts.join(' · ');
+    return member ?? _jsonText(resultJson, 'title') ?? '';
+  }
+
+  String _hiveTaskSummary(String Function(String) oneLine) {
+    final taskTitle = _jsonText(resultJson, 'taskTitle') ?? _jsonText(args, 'title') ?? '';
+    final to = _jsonText(resultJson, 'to') ?? _jsonText(args, 'to');
+    final roomTitle = _jsonText(resultJson, 'title');
+    final cleanTask = oneLine(taskTitle);
+    return [
+      if (cleanTask.isNotEmpty) cleanTask,
+      if (to != null) '→ $to',
+      if (cleanTask.isEmpty && roomTitle != null) roomTitle,
+    ].join(' · ');
+  }
+
   /// 参数的可读形式(展开区"参数"一栏)。
   late final String prettyArguments = _pretty();
 
@@ -327,6 +632,16 @@ class ToolView {
   }
 
   bool get hasImages => images.isNotEmpty || imagePath != null;
+
+  /// Explicit image reads (`read_image`, or `read` that returned an image block)
+  /// preview directly beneath the standalone row without opening raw details.
+  /// High-frequency capture tools stay collapsed on standalone rows and surface
+  /// through group / turn thumbnail strips instead.
+  bool get hasInlineImagePreview =>
+      hasImages &&
+      media == null &&
+      pluginView is! DshUiParsed &&
+      (name == 'read_image' || (name == 'read' && images.isNotEmpty));
 
   /// 结果文本(原样,含 ANSI)。
   String get resultText => item.resultText;
@@ -470,11 +785,10 @@ class ToolView {
         return (code: lines.join('\n'), firstLine: first, language: language);
       }
     }
-    final numbered = RegExp(r'^(\d+): ?(.*)$');
     final lines = <String>[];
     int? first;
     for (final raw in item.resultText.split('\n')) {
-      final m = numbered.firstMatch(raw);
+      final m = _numberedLine.firstMatch(raw);
       if (m == null) {
         if (first != null) break;
         continue;
@@ -534,9 +848,9 @@ extension PhoneResultText on DshPhoneResult {
       'unsupported' => appL10n.systemActionsResultUnsupported,
       'not_foreground' => appL10n.systemActionsResultOffScreen,
       'native_unavailable' || 'owner_retired' || 'closed' => appL10n.systemActionsResultUnavailable,
-      'reminder_refused' when AppLocale.isEnglish => appL10n.harmonyReminderRefused,
+      'reminder_refused' when !AppLocale.isChinese => appL10n.harmonyReminderRefused,
       // The native side's own reason says which part of it; it only has Chinese.
-      _ => AppLocale.isEnglish ? appL10n.systemActionsResultNotRun : message,
+      _ => !AppLocale.isChinese ? appL10n.systemActionsResultNotRun : message,
     },
   };
 }

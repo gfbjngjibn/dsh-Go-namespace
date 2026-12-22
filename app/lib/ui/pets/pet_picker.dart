@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../pets/pet_library.dart';
 import '../../pets/pet_pack.dart';
@@ -21,6 +22,7 @@ import '../../pets/pet_prefs.dart';
 import '../../pets/pet_signals.dart';
 import '../../pets/pet_state.dart';
 import '../bots/bot_sheets.dart' show confirmDelete;
+import '../common/app_dialog.dart';
 import '../common/pressable.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
@@ -136,7 +138,7 @@ class _PetPickerState extends ConsumerState<PetPicker> {
     }
   }
 
-  Future<void> _showCodexWarnings(PetPack pack, List<String> warnings) => showDialog<void>(
+  Future<void> _showCodexWarnings(PetPack pack, List<String> warnings) => showAppDialog<void>(
     context: context,
     builder: (dialog) {
       final l10n = dialog.l10n;
@@ -168,6 +170,7 @@ class _PetPickerState extends ConsumerState<PetPicker> {
     final messenger = ScaffoldMessenger.maybeOf(context);
     final ok = await confirmDelete(context, title: l10n.botsPetRemoveTitle(pack.name), body: l10n.botsPetRemoveBody);
     if (!ok || !mounted) return;
+    Feel.thud();
     try {
       // On failure the pet stays, chosen again if it was (UserPetsController.remove).
       await ref.read(userPetsProvider.notifier).remove(pack.id);
@@ -285,7 +288,7 @@ class _Option extends ConsumerWidget {
     final dark = theme.brightness == Brightness.dark;
     final duration = AppMotion.of(context, AppMotion.quick);
     final pack = id == noPetId ? null : ref.watch(petPackProvider(id)).value;
-    final name = AppLocale.isEnglish ? petNames[id] ?? pack?.name ?? id : pack?.name ?? petNames[id] ?? id;
+    final name = AppLocale.isChinese ? pack?.name ?? petNames[id] ?? id : petNames[id] ?? pack?.name ?? id;
     return Semantics(
       selected: selected,
       inMutuallyExclusiveGroup: true,

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_quit">Salir</string>
+    <string name="quit_title">¿Cerrar DSH Go y el contenedor?</string>
+    <string name="quit_message">Se detendrán el motor local, el contenedor de sistema y sus servicios. Después se cerrará la aplicación.</string>
+    <string name="quit_confirm">Salir</string>
+    <string name="quit_cancel">Cancelar</string>
+    <string name="quit_progress">Deteniendo el motor y el contenedor de sistema…</string>
+    <string name="quit_container_failed">El contenedor de sistema no se apagó correctamente</string>
+</resources>

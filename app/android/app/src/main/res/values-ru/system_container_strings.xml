@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_quit">Выйти</string>
+    <string name="quit_title">Закрыть DSH Go и контейнер?</string>
+    <string name="quit_message">Локальный движок, системный контейнер и его службы будут остановлены, затем приложение закроется.</string>
+    <string name="quit_confirm">Выйти</string>
+    <string name="quit_cancel">Отмена</string>
+    <string name="quit_progress">Остановка движка и системного контейнера…</string>
+    <string name="quit_container_failed">Не удалось остановить системный контейнер</string>
+</resources>

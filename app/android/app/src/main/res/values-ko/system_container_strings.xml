@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_quit">종료</string>
+    <string name="quit_title">DSH Go와 컨테이너를 종료할까요?</string>
+    <string name="quit_message">로컬 엔진과 시스템 컨테이너를 중지한 다음 앱을 닫습니다. 컨테이너의 서비스도 중지됩니다.</string>
+    <string name="quit_confirm">종료</string>
+    <string name="quit_cancel">취소</string>
+    <string name="quit_progress">엔진과 시스템 컨테이너 중지 중…</string>
+    <string name="quit_container_failed">시스템 컨테이너가 정상적으로 종료되지 않았습니다</string>
+</resources>

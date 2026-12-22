@@ -1,0 +1,8 @@
+[Unit]
+Description=Private network for Docker, containerd and Podman
+StopWhenUnneeded=yes
+
+[Service]
+PrivateNetwork=yes
+PrivateMounts=no
+ExecStart=/usr/bin/sleep infinity

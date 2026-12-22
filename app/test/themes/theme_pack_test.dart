@@ -238,14 +238,25 @@ void main() {
     expect(() => ThemePack.parse(seamManifest({'extends': 'not-a-built-in'})), throwsFormatException);
   });
 
-  test('localized text prefers the matching language and falls back to the other', () {
+  test('localized text prefers Chinese for zh and English for all other locales', () {
     const both = ThemeLocalizedText(zh: '你好', en: 'Hello');
     expect(both.resolve('en'), 'Hello');
     expect(both.resolve('zh'), '你好');
-    expect(both.resolve('ja'), '你好');
+    expect(both.resolve('zh-CN'), '你好');
+    for (final code in const ['ja', 'ru', 'es', 'ko']) {
+      expect(both.resolve(code), 'Hello', reason: code);
+    }
     expect(both.resolve(null), '你好');
     expect(const ThemeLocalizedText(zh: '你好').resolve('en'), '你好');
     expect(const ThemeLocalizedText(en: 'Hello').resolve('zh'), 'Hello');
+
+    const named = ThemePack(id: 'demo', name: '示例', titleZh: '示例主题', titleEn: 'Demo Theme');
+    expect(named.displayName('zh'), '示例主题');
+    expect(named.displayName('zh-CN'), '示例主题');
+    for (final code in const ['en', 'ja', 'ru', 'es', 'ko']) {
+      expect(named.displayName(code), 'Demo Theme', reason: code);
+    }
+    expect(named.displayName(), '示例');
   });
 
   test('validator accepts WebP and GIF images only when the header matches the extension', () {
@@ -458,5 +469,70 @@ void main() {
     expect(container.read(activeThemePackProvider), isNull);
     expect(container.read(accentProvider), AppAccent.daiqing);
     expect(prefs.getString('appearance.theme_pack'), isNull);
+  });
+
+  test('new surface, gradient, bubble, reply and divider options round-trip and validate cleanly', () {
+    final pack = ThemePack.parse({
+      'schema': 1,
+      'id': 'atelier-plus',
+      'name': 'Atelier Plus',
+      'surfaces': {'preset': 'elevated', 'backdropGradient': 'radial', 'pattern': 'waves', 'patternOpacity': 0.08},
+      'shapes': {'bubbleMaxWidth': 0.72},
+      'components': {'userBubbleStyle': 'gradient', 'assistantStyle': 'glass', 'turnDivider': 'fade'},
+    });
+    expect(pack.surfaces.preset, ThemeSurfacePreset.elevated);
+    expect(pack.surfaces.backdropGradient, ThemeBackdropGradient.radial);
+    expect(pack.surfaces.pattern, ThemeBackdropPattern.waves);
+    expect(pack.shapes.bubbleMaxWidth, 0.72);
+    expect(pack.components.userBubbleStyle, ThemeUserBubbleStyle.gradient);
+    expect(pack.components.assistantStyle, ThemeAssistantStyle.glass);
+    expect(pack.components.turnDivider, ThemeTurnDivider.fade);
+    expect(ThemePack.parse(pack.toJson()), pack);
+
+    // Defaults stay omitted from JSON for schema compactness and backwards compatibility.
+    const defaults = ThemePack(id: 'clean', name: 'Clean');
+    expect((defaults.toJson()['surfaces'] as Map).containsKey('backdropGradient'), isFalse);
+    expect(defaults.toJson().containsKey('shapes'), isFalse);
+
+    expect(
+      () => ThemePack.parse({
+        'schema': 1,
+        'id': 'bad-width',
+        'name': 'Bad',
+        'shapes': {'bubbleMaxWidth': 0.5},
+      }),
+      throwsFormatException,
+    );
+  });
+
+  test('all 5 built-in presets build cleanly in light and dark mode with readable contrast', () {
+    for (final pack in ThemePack.builtIns) {
+      final accent = AppAccent.fromThemePack(pack);
+      for (final dark in [false, true]) {
+        final theme = dark
+            ? buildDarkTheme(accent: accent, themePack: pack)
+            : buildLightTheme(accent: accent, themePack: pack);
+        final scheme = theme.colorScheme;
+        final surfaces = theme.extension<DshSurfaces>()!;
+        final style = theme.extension<DshThemeStyle>()!;
+        expect(
+          contrastRatio(scheme.onSurface, surfaces.backdropTop),
+          greaterThanOrEqualTo(7.0),
+          reason: '${pack.id} ${dark ? 'dark' : 'light'} onSurface vs backdropTop',
+        );
+        expect(
+          contrastRatio(surfaces.onUserBubble, surfaces.userBubble),
+          greaterThanOrEqualTo(7.0),
+          reason: '${pack.id} ${dark ? 'dark' : 'light'} userBubble contrast',
+        );
+        if (style.sendButton != null && style.onSendButton != null) {
+          expect(
+            contrastRatio(style.onSendButton!, style.sendButton!),
+            greaterThanOrEqualTo(4.5),
+            reason: '${pack.id} ${dark ? 'dark' : 'light'} sendButton contrast',
+          );
+        }
+      }
+    }
   });
 }

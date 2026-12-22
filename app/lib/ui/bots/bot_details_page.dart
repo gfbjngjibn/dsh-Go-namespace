@@ -11,6 +11,7 @@ import '../../l10n/l10n.dart';
 import '../../state/bots_state.dart';
 import '../chat/chat_list.dart';
 import '../common/app_sheet.dart';
+import '../common/fluid_bits.dart';
 import '../common/list_page_row.dart';
 import '../common/page_hero.dart';
 import '../common/sheet_title_bar.dart';
@@ -62,6 +63,7 @@ class BotDetailsPage extends ConsumerWidget {
       body: context.l10n.botsDeleteBotBody,
     );
     if (!ok || !context.mounted || !scope.current(context, ref)) return;
+    Feel.thud();
     final navigator = Navigator.of(context);
     await _update(context, ref, scope, (api) => api.deleteBot(bot.id));
     // Removal is expected after success; only connection identity may govern navigation.
@@ -276,7 +278,14 @@ class BotDetailsPage extends ConsumerWidget {
                 ),
                 if (writable)
                   ListPageRow(
-                    icon: main ? AppIcons.favoriteActive : AppIcons.favorite,
+                    leading: BounceToggleIcon(
+                      active: main,
+                      child: Icon(
+                        main ? AppIcons.favoriteActive : AppIcons.favorite,
+                        size: 20,
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
                     title: main ? l10n.botsUnsetMain : l10n.botsSetMain,
                     chevron: false,
                     onTap: () => _update(context, ref, scope, (api) => api.setMain(bot.id, main: !main)),

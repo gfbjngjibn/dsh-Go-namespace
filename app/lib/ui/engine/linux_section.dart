@@ -6,6 +6,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
@@ -54,12 +55,20 @@ class LinuxSection extends ConsumerWidget {
         ],
       ),
     );
-    if (ok == true) await ref.read(iosGuestProvider.notifier).uninstall();
+    if (ok != true) return;
+    Feel.thud();
+    await ref.read(iosGuestProvider.notifier).uninstall();
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
+    // The install you watched finished: Linux is here.
+    ref.listen(iosGuestProvider, (before, now) {
+      if ((before?.installing ?? false) && !now.installing && now.failure == null && (now.status?.installed ?? false)) {
+        Feel.finished();
+      }
+    });
     final view = ref.watch(iosGuestProvider);
     final status = view.status;
     // An app built without it, or not known yet: nothing to offer.

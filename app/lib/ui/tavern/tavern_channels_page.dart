@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../state/provider_keys.dart';
 import '../../state/providers_state.dart';
@@ -195,7 +196,7 @@ class _TavernChannelEditPageState extends ConsumerState<TavernChannelEditPage> {
       final models = await fetchTavernModels(_baseUrl.text.trim(), await _currentKey(), headers: headers);
       if (!mounted) return;
       if (models.isEmpty) return setState(() => _fetchNote = l10n.tavernChannelNoModels);
-      final picked = await _pickModel(context, models, _model.text.trim());
+      final picked = await pickTavernModel(context, models, _model.text.trim());
       if (picked != null && mounted) {
         _model.text = picked;
         setState(() => _modelError = null);
@@ -271,6 +272,7 @@ class _TavernChannelEditPageState extends ConsumerState<TavernChannelEditPage> {
       body: l10n.tavernChannelDeleteMessage,
     );
     if (!ok || !mounted) return;
+    Feel.thud();
     await ref.read(tavernSettingsProvider.notifier).deleteChannel(channel.id);
     _saved = true;
     if (mounted) Navigator.of(context).pop();
@@ -479,7 +481,7 @@ class _TavernChannelEditPageState extends ConsumerState<TavernChannelEditPage> {
 }
 
 /// The endpoint's models in a sheet with a search field; the one tapped.
-Future<String?> _pickModel(BuildContext context, List<String> models, String current) => showAppSheet<String>(
+Future<String?> pickTavernModel(BuildContext context, List<String> models, String current) => showAppSheet<String>(
   context,
   isScrollControlled: true,
   heightFactor: 0.8,

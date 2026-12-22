@@ -1,0 +1,11 @@
+[Unit]
+Description=DSH container network via pasta
+BindsTo=dsh-netns.service
+After=dsh-netns.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/opt/node/bin/node /run/dsh-net/network.mjs
+TimeoutStartSec=15

@@ -130,6 +130,7 @@ object SystemContainer {
         val staging = File(dir, "rootfs.partial")
         /** dshns's state: lock, init.pid, console and monitor logs. */
         val state = File(dir, "state")
+        val network = File(state, "network")
         /** What the running container was started with; a start with different binds restarts it. */
         val started = File(state, "started")
         val storage = File(dir, "storage.img")
@@ -193,7 +194,7 @@ object SystemContainer {
                 onProgress(read, image.bytes)
             }
         }
-        val extractor = TarExtractor(staging, progress)
+        val extractor = TarExtractor(staging, cleanTarget = true, onProgress = progress)
         if (image.asset.endsWith(".xz")) {
             extractor.extractDecoded(ParallelXZInputStream.open({ AssetSeekableInputStream(context.assets.openFd(asset)) }, progress))
         } else {
@@ -221,15 +222,21 @@ object SystemContainer {
 
     /**
      * `dshns start`: [storage] holds PhoneStorage's binds (host[:guest]) when the app may reach
-     * the phone's files. `--net` gives the container its own network namespace (and marks
-     * containers started before it had one, so that they restart).
+     * the phone's files. Mount units under /run so upgrades also cover existing systems.
      */
     fun startArgs(layout: Layout, prootRootfs: File, storage: List<String>, uid: Int, gid: Int, groups: List<Int>): List<String> {
         val args = ArrayList(containerArgs(layout, "start", uid, gid, groups))
         for (path in SHARED) args += listOf("--bind", "${File(prootRootfs, path).path}:/$path")
         args += listOf("--bind", "${File(prootRootfs, "etc").path}:$PROOT_ETC:ro")
         for (bind in storage) args += listOf("--bind", "${bind.substringBefore(':')}:${bind.substringAfter(':', bind)}")
-        args += "--net"
+        fun mount(name: String, target: String) {
+            args += listOf("--bind", "${File(layout.network, name).path}:$target:ro")
+        }
+        args += listOf("--bind", "${layout.network.path}:/run/dsh-net:ro")
+        for (unit in listOf("dsh-netns.service", "dsh-net.service")) mount(unit, "/run/systemd/system/$unit")
+        for (daemon in listOf("docker", "containerd", "podman")) {
+            mount("daemon.conf", "/run/systemd/system/$daemon.service.d/90-dsh-net.conf")
+        }
         return args
     }
 
@@ -248,17 +255,13 @@ object SystemContainer {
 
     /**
      * `dshns exec` of a proot argv's guest command, run as the container's root at its cwd.
-     * [forwardPort] relays the host's 127.0.0.1:<port> to the same port inside the container;
-     * the engine keeps binding 127.0.0.1 (dsh web refuses a wildcard address), so the app keeps
-     * its loopback origin (a secure context). [phoneSocket] is this launch's App-owned
-     * abstract socket name, offered to container root by the Unix relay.
+     * The engine shares Android loopback. The Unix relays check both peers' UIDs.
      */
-    fun execCommand(layout: Layout, prootArgv: List<String>, forwardPort: Int? = null, phoneSocket: String? = null, siwcSocket: String? = null): List<String> {
+    fun execCommand(layout: Layout, prootArgv: List<String>, phoneSocket: String? = null, siwcSocket: String? = null): List<String> {
         val guest = guest(prootArgv)
-        val forward = if (forwardPort != null) listOf("--forward", "$forwardPort") else emptyList()
         val phone = if (phoneSocket != null) listOf("--phone-socket", phoneSocket) else emptyList()
         val siwc = if (siwcSocket != null) listOf("--siwc-socket", siwcSocket) else emptyList()
-        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + forward + phone + siwc + listOf("--") + guest.argv)
+        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + phone + siwc + listOf("--") + guest.argv)
     }
 
     /**
@@ -271,14 +274,24 @@ object SystemContainer {
     fun start(context: Context, args: List<String>, runtime: String, launcher: String?, dockerTakeover: Boolean = false,
               log: (String) -> Unit) {
         val layout = layout(context)
-        val signature = signature(runtime, args, dockerTakeover, launcher)
+        val assets = listOf("pasta", "network.mjs", "daemon.conf", "dsh-netns.service", "dsh-net.service")
+            .associateWith { name -> context.assets.open("${RuntimeManifest.ASSET_DIR}/system-net/$name").use { it.readBytes() } }
+        val digest = MessageDigest.getInstance("SHA-256")
+        for (bytes in assets.values) digest.update(bytes)
+        val signature = signature(runtime, args, dockerTakeover, launcher) + "\n" +
+            digest.digest().joinToString("") { "%02x".format(it) }
         if (running(context)) {
             val was = runCatching { layout.started.readText() }.getOrNull()
             if (was == signature) return
             log("[dsh-app] system container runs with an older runtime or other binds; restarting it")
             check(stop(context, log)) { "system container did not stop" }
         }
-        layout.state.mkdirs()
+        layout.network.mkdirs()
+        for ((name, bytes) in assets) {
+            val file = File(layout.network, name)
+            file.writeBytes(bytes)
+            if (name == "pasta") check(file.setExecutable(true)) { "cannot make pasta executable" }
+        }
         val out = RootShell.run(su(args), timeoutMs = 60_000)
         if (out.lines.none { it.startsWith("running ") }) {
             throw IOException("system container did not start: " +
@@ -316,8 +329,7 @@ object SystemContainer {
 
     /**
      * The app takes Docker's daemon configuration over: a bridge Docker can create inside the
-     * container's netns with Docker's iptables rules, IPv6 on it too (a ULA Docker NATs, as
-     * dshns NATs the container's own), and FORWARD's policy left at ACCEPT (Docker's DROP
+     * daemons' private network with Docker's iptables rules, IPv6 on it too, and FORWARD's policy left at ACCEPT (Docker's DROP
      * would also drop the phone's connections to ports Podman publishes). Called before the
      * container starts; the daemon reads it at boot.
      */
@@ -431,18 +443,15 @@ object SystemContainer {
         return changed
     }
 
-    /**
-     * 「局域网访问容器」: dshns lets anything routed to the container's subnet in while
-     * state/lan exists, and checks every two seconds, so a running container follows at once.
-     */
+    /** Only wildcard TCP publications may be shared. The network service watches this directory. */
     fun setLanAccess(context: Context, enabled: Boolean) {
-        val state = layout(context).state
+        val state = layout(context).network
         val flag = File(state, "lan")
         if (enabled) {
             state.mkdirs()
             flag.createNewFile()
         } else {
-            flag.delete()
+            check(flag.delete() || !flag.exists()) { "cannot disable LAN forwarding" }
         }
     }
 

@@ -84,14 +84,14 @@ internal class SystemEngine(
         host.emitStatus()
     }
 
-    /** 「局域网访问容器」, off by default: routed traffic may only answer the container. */
+    /** Wildcard published TCP ports only. The old routed-subnet preference cannot authorize a host bind. */
     private fun lanAccess(): Boolean = prefs.getBoolean(K_LAN_ACCESS, false)
 
-    /** Applies at once to a running container (dshns re-checks its flag every two seconds). */
+    /** Applies at once to a running container (the network service polls the flag). */
     fun setLanAccess(enabled: Boolean) = synchronized(controller) {
         check(!host.resetting) { "the app is being reset" }
-        prefs.edit().putBoolean(K_LAN_ACCESS, enabled).apply()
         SystemContainer.setLanAccess(app, enabled)
+        prefs.edit().putBoolean(K_LAN_ACCESS, enabled).apply()
         log("[dsh-app] LAN access to the system container ${if (enabled) "on" else "off"}")
         host.emitStatus()
     }
@@ -191,6 +191,10 @@ internal class SystemEngine(
         thread(name = "dsh-system", isDaemon = true) {
             val result = runCatching {
                 synchronized(lock) {
+                    // SAF maintenance owns the shared /root and runtime binds until it closes.
+                    if (action == "start" || action == "backup" || action == "restore") {
+                        check(!controller.rootMaintenanceBlocksRuntime()) { "turn off rootfs maintenance first" }
+                    }
                     if (action == "start") {
                         check(host.installer.isCurrent()) { "runtime not installed" }
                         val storage = host.phoneStorage && PhoneStorage.isGranted(app)
@@ -255,8 +259,8 @@ internal class SystemEngine(
         }
     }
 
-    /** Reset's step before the runtime goes: the container's /root and DSH layer are binds into it. */
-    fun stopForReset() = synchronized(lock) {
+    /** Before reset or rootfs maintenance: the container's /root and DSH layer are binds into it. */
+    fun stopForRootChange() = synchronized(lock) {
         check(SystemContainer.stopIfRunning(app, ::log)) { "system container did not stop" }
     }
 
@@ -265,7 +269,7 @@ internal class SystemEngine(
         val ENGINE_BUSY = ENGINE_MOVING + setOf(RuntimeController.Phase.RUNNING, RuntimeController.Phase.INSTALLING)
         const val K_SYSTEM_ENGINE = "systemEngine"
         const val K_DOCKER_TAKEOVER = "dockerTakeover"
-        const val K_LAN_ACCESS = "systemLanAccess"
+        const val K_LAN_ACCESS = "systemPublishedTcpAccess"
         /** Runtime version the system container launch failed with; the next method until it changes or the user retries. */
         const val K_SYSTEM_FAILED = "systemEngineFailedRuntime"
     }

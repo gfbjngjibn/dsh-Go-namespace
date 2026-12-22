@@ -11,7 +11,9 @@ class PhoneBridgeContainerTest {
     private val bindFailure: (String) -> LocalServerSocket = { throw IOException("bind failed") }
 
     @Test fun containerOffersOnlyUnixAtLaunchAndAfterTheReachabilityCheck() {
+        var bound = ""
         val bridge = PhoneBridge(server, {}, bindLocal = { name ->
+            bound = name
             object : LocalServerSocket(name) {
                 override fun accept(): LocalSocket = throw IOException("test listener closed")
             }
@@ -19,6 +21,7 @@ class PhoneBridgeContainerTest {
         try {
             val endpoint = bridge.start(withTcp = true, unixOnly = true)
             assertNotNull(endpoint.abstractName)
+            assertEquals("${endpoint.abstractName}.app", bound)
             assertNull(endpoint.tcpPort)
             assertNull(bridge.addTcp())
         } finally {

@@ -46,13 +46,15 @@ class WallpaperFrame {
   /// The performance profile's lightweight mode: less blur, fewer pixels.
   final bool lightweight;
 
-  /// An animated picture may play here (motion isn't reduced).
+  /// An animated picture or a clip may play here (motion isn't reduced).
   final bool motion;
 
-  /// Whether [wallpaper] is an animation this device could play: one whose frames are too
-  /// large to keep decoding isn't ([WallpaperBake.motionSide]).
-  bool playable(CustomWallpaper wallpaper) =>
-      wallpaper.animated && math.max(wallpaper.width, wallpaper.height) <= WallpaperBake.motionSideFor(lightweight);
+  /// Whether [wallpaper] moves on this device: a clip, but not in the lightweight profile (its
+  /// frames come at the video's rate, blurred); an animation, unless its frames are too large to
+  /// keep decoding ([WallpaperBake.motionSide]).
+  bool playable(CustomWallpaper wallpaper) => wallpaper.video
+      ? !lightweight
+      : wallpaper.animated && math.max(wallpaper.width, wallpaper.height) <= WallpaperBake.motionSideFor(lightweight);
 
   /// Whether [wallpaper] plays on this screen rather than showing its first frame.
   bool plays(CustomWallpaper wallpaper) => motion && wallpaper.play && playable(wallpaper);
@@ -137,6 +139,31 @@ abstract final class WallpaperBake {
   /// [k] pixels per dp, or fewer under a blur: past σ 6 a picture loses nothing at a lower
   /// resolution, so it bakes smaller (never under 0.75 px per dp for that reason).
   static double densityAt(double k, double sigma) => sigma <= 6 ? k : math.min(k, math.max(0.75, k * 6 / sigma));
+
+  /// Downscale factor (<= 1.0) for live blurs above σ = 6 dp, matching [densityAt].
+  static double blurScale(double dpr, double sigma) {
+    if (sigma <= 6 || dpr <= 0) return 1.0;
+    return (densityAt(dpr, sigma) / dpr).clamp(0.25, 1.0);
+  }
+
+  /// Live Gaussian blur filter; downscales input before blurring when [sigma] > 6 dp.
+  static ui.ImageFilter blurFilter(double sigma, double dpr, {ui.TileMode? tileMode}) {
+    final scale = blurScale(dpr, sigma);
+    if (scale >= 0.99) {
+      return ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma, tileMode: tileMode);
+    }
+    final scaled = sigma * scale;
+    final inv = 1 / scale;
+    final down = Float64List.fromList([scale, 0, 0, 0, 0, scale, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    final up = Float64List.fromList([inv, 0, 0, 0, 0, inv, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    return ui.ImageFilter.compose(
+      outer: ui.ImageFilter.matrix(up, filterQuality: FilterQuality.medium),
+      inner: ui.ImageFilter.compose(
+        outer: ui.ImageFilter.blur(sigmaX: scaled, sigmaY: scaled, tileMode: tileMode),
+        inner: ui.ImageFilter.matrix(down, filterQuality: FilterQuality.medium),
+      ),
+    );
+  }
 
   /// What a playing [w] decodes its frames from: the file as it is ([WallpaperFrame.plays]
   /// has seen to its size).
@@ -234,12 +261,13 @@ class WallpaperRenderer {
     }
 
     final cached = _source;
-    if (cached != null && cached.path == w.path) {
+    // A clip is baked from its poster.
+    if (cached != null && cached.path == w.still) {
       if (cached.image.width + 1 >= target(cached.intrinsicWidth, cached.intrinsicHeight)) return cached.image;
     }
     ui.Codec? codec;
     try {
-      final buffer = await ui.ImmutableBuffer.fromFilePath(w.path);
+      final buffer = await ui.ImmutableBuffer.fromFilePath(w.still);
       var iw = 0, ih = 0;
       codec = await ui.instantiateImageCodecWithSize(
         buffer,
@@ -254,7 +282,7 @@ class WallpaperRenderer {
       final image = (await codec.getNextFrame()).image;
       decodes++;
       release();
-      _source = _Decoded(w.path, image, iw, ih);
+      _source = _Decoded(w.still, image, iw, ih);
       return image;
     } catch (error) {
       debugPrint('wallpaper: unreadable: $error');

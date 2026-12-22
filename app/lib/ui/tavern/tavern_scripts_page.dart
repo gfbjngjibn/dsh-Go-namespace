@@ -11,6 +11,7 @@ import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../tavern/tavern_provider.dart';
 import '../common/app_sheet.dart';
@@ -77,6 +78,7 @@ class TavernScriptsPage extends ConsumerWidget {
       message: l10n.tavernScriptDeleteMessage,
     );
     if (!ok || !context.mounted) return;
+    Feel.thud();
     await _change(context, () => ref.read(tavernProvider).deleteGlobalScript(entry.id));
   }
 
@@ -200,6 +202,7 @@ class _OrderSheetState extends ConsumerState<_OrderSheet> {
   Future<void> _saving = Future.value();
 
   void _move(int from, int to) {
+    Feel.tick();
     setState(() {
       final moved = _rows.removeAt(from);
       _rows.insert(to.clamp(0, _rows.length), moved);
@@ -253,6 +256,7 @@ class _OrderSheetState extends ConsumerState<_OrderSheet> {
                       buildDefaultDragHandles: false,
                       padding: const EdgeInsets.symmetric(vertical: 4),
                       itemCount: _rows.length,
+                      onReorderStart: (_) => Feel.press(),
                       onReorderItem: _move,
                       itemBuilder: (context, i) => ListPageRow(
                         key: ValueKey('tavern-scripts-order-${_rows[i].id}'),

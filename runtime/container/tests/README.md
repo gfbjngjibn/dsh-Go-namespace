@@ -13,6 +13,7 @@
 | `stop-engine.sh`、`restart-engine.sh` | 本机 | 从引擎页停止、重启引擎（界面是中文时）。 |
 | `prep.sh` | 容器（经 `cx.sh`） | 装测试工具，在 `/home/ubuntu/mig` 放一组测试文件（setuid、xattr、ACL、硬链接、稀疏文件等），记下 `/root/mig-before*.txt`。 |
 | `check1.sh`、`check2.sh` | 容器（经 `cx.sh`） | 和 `prep.sh` 的记录比对属主、权限、xattr、ACL；看 `/dev/fuse`、`/dev/net/tun` 能不能打开；测存储上的 setuid。 |
+| `network.sh` | 测试容器（经 `cx.sh`） | 离线检查独立网络、双栈默认路由、Docker 和 Podman 发布和回收 TCP 端口。需装 Docker、Podman、netcat-openbsd 和 curl，关闭对外开放端口。 |
 | `speed.sh` | 容器（经 `cx.sh`） | rootfs → `/home` 的复制速度（会写 2 GiB 再删）。 |
 | `systest.sh` | 设备（root） | `/home` 搬迁的失败路径 T1–T7，用单独的测试容器 `dshtest`（`dshns run`），不碰用户的容器。 |
 | `runfail.sh [DSHNS]` | 设备（root） | `dshns run` 在挂存储、建容器根这两处失败后，不该留下自己的 cgroup。用空的 rootfs，不用解镜像；可以传一个还没装进 APK 的 dshns。用户的容器在跑时只能看到 `dsh-go/dshtest` 这一层；用户的容器停着时还能看到 `dsh-go`、根组 `+pids` 和 `pids.root` 记录是否收回（旧版会留下根组的 `+pids`，而记录随测试目录删掉了，要手动 `echo -pids > /sys/fs/cgroup/cgroup.subtree_control`）。 |

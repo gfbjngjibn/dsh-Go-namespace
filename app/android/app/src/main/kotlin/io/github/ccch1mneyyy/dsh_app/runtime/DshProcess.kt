@@ -79,6 +79,10 @@ class DshProcess(
     private var exec: SystemExec? = null
     val system: Boolean get() = exec != null
 
+    /** True only once tawcroot-specific launch setup (dev-view or process spawn) begins. */
+    @Volatile var tawcLaunchAttempted: Boolean = false
+        private set
+
     val launchDiagnostics = LaunchDiagnostics()
     val executionMode: String? get() = launchDiagnostics.currentMode(process?.isAlive == true)
 
@@ -129,7 +133,6 @@ class DshProcess(
             "{NATIVE_LIB_DIR}" to context.applicationInfo.nativeLibraryDir,
             "{ROOTFS}" to rootfs.canonicalPath,
             "{TMP}" to tmp.absolutePath,
-            "{FILES_DIR}" to context.filesDir.absolutePath,
             "{PORT}" to port.toString(),
         )
         fun expand(s: String) = vars.entries.fold(s) { acc, (k, v) -> acc.replace(k, v) }
@@ -158,6 +161,7 @@ class DshProcess(
                 bindsPlaced = true
             }
             if (arg == GUEST_ENV) {
+                if (system) argv += "CONTAINER_HOST=unix:///run/podman/podman.sock"
                 effectiveGuestEnv.forEach { (k, v) -> argv += "$k=$v" }
                 guestEnvPlaced = true
             } else {
@@ -208,16 +212,15 @@ class DshProcess(
             env.clear()
             env.putAll(plan.environment)
         } else if (system) {
-            // dsh web refuses a wildcard bind address, so it keeps binding 127.0.0.1 inside the
-            // container netns; dshns exec --forward relays the app's 127.0.0.1:<port> to it,
-            // and offers the mounted phone MCP endpoint inside the same netns.
             val phoneSocket = if (phoneMounted) phone?.abstractName else null
-            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv, port, phoneSocket, siwcSocket))
+            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv, phoneSocket, siwcSocket))
             env.clear()
             env["PATH"] = "/system/bin:/system/xbin"
         }
         if (tawcPlan != null) {
+            tawcLaunchAttempted = true
             TawcrootLaunch.writeDevView(tawcPlan.devView)
+            tawcLaunchAttempted = false
             builder.command(tawcPlan.argv).directory(File(tawcPlan.cwd))
             env.clear()
             env.putAll(tawcPlan.environment)
@@ -236,6 +239,7 @@ class DshProcess(
             return
         }
         onLaunchMethod?.invoke(direct)
+        if (tawcPlan != null) tawcLaunchAttempted = true
         val p = builder.start()
         process = p
         launchDiagnostics.spawned()
@@ -320,7 +324,14 @@ class DshProcess(
             throw IllegalStateException("files from the tawcroot launch need ${result.need shr 20} MB plus " +
                 "${L2sMigration.MARGIN shr 20} MB spare to switch back, ${result.free shr 20} MB free; free up space or turn tawcroot on again")
         }
-        listener.onLog("[dsh-app] tawcroot: turned ${(result as TawcrootLinks.Result.Done).names} linked names into files in ${(System.nanoTime() - started) / 1_000_000} ms", "system")
+        val done = result as TawcrootLinks.Result.Done
+        listener.onLog("[dsh-app] tawcroot: turned ${done.names} linked names into files in ${(System.nanoTime() - started) / 1_000_000} ms", "system")
+        if (done.unseen) {
+            listener.onLog(
+                "[dsh-app] tawcroot: conversion incomplete (${done.unreadableDirs} unreadable path(s), ${done.missingObjects} missing object(s)); kept link store so data can still be recovered",
+                "system",
+            )
+        }
     }
 
     /** Waits for cleanup and exit reporting; zero waits until completion. */
@@ -434,12 +445,18 @@ class DshProcess(
         val base = "http://127.0.0.1:$port"
         thread(name = "dsh-ready", isDaemon = true) {
             val deadline = System.currentTimeMillis() + 90_000
+            var delayMs = 20L
             while (System.currentTimeMillis() < deadline && !stopping && process?.isAlive == true) {
                 if (canConnect(port)) {
                     listener.onReady(this, base, token)
                     return@thread
                 }
-                Thread.sleep(250)
+                Thread.sleep(delayMs)
+                delayMs = when {
+                    delayMs < 50L -> 50L
+                    delayMs < 100L -> 100L
+                    else -> 250L
+                }
             }
             if (!stopping && process?.isAlive == true) {
                 failStart("token seen but port $port never accepted connections")

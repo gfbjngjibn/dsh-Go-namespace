@@ -16,8 +16,9 @@ import '../../../feel/feel.dart';
 import '../../../l10n/l10n.dart';
 import '../../../state/engine_settings_state.dart';
 import '../../../state/media_catalog.dart';
-import '../../../state/media_generation.dart' show GenerateKind, mediaCatalogProvider;
+import '../../../state/media_generation.dart' show GenerateKind, GenerateModelTag, mediaCatalogProvider;
 import '../../../state/media_settings.dart';
+import '../../common/app_dialog.dart';
 import '../../engine_settings/field_row.dart';
 import '../../engine_settings/field_sheets.dart';
 import '../../engine_settings/schema_form.dart';
@@ -45,7 +46,7 @@ class MediaServiceDetailPage extends ConsumerWidget {
     final service = settings == null
         ? null
         : mediaServiceById(mediaServicesOf(settings.valueOf(FieldRef(ns, const ['services']))), serviceId);
-    final title = service == null ? serviceId : mediaServiceTitle(service, presets, english: AppLocale.isEnglish);
+    final title = service == null ? serviceId : mediaServiceTitle(service, presets, english: AppLocale.usesEnglishFallback);
     return EngineFormScaffold(
       title: title,
       namespaces: [ns],
@@ -78,7 +79,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
     }
     final presets = mediaPresetsOf(view);
     final preset = mediaPresetForService(presets, service);
-    final english = AppLocale.isEnglish;
+    final english = AppLocale.usesEnglishFallback;
     final title = mediaServiceTitle(service, presets, english: english);
     final catalog = ref.watch(mediaCatalogProvider);
     final catalogNote = mediaCatalogNote(catalog, l10n);
@@ -181,9 +182,16 @@ class _MediaServiceDetailBody extends ConsumerWidget {
     );
 
     // ── Models ─────────────────────────────────────────────────────────────
+    final customCompatible = service.profile == 'openai-compatible';
+    bool validModelId(String id) {
+      final known = catalog.modelOf(id);
+      if (known != null) return known.profile == service.profile && known.allowedOnBaseUrl(service.baseUrl);
+      return customCompatible && GenerateModelTag.markable(service.id, id) && GenerateModelTag.expressible(id);
+    }
+
     final profileModels = [
       for (final model in catalog.models.values)
-        if (model.profile == service.profile) model,
+        if (model.profile == service.profile && model.allowedOnBaseUrl(service.baseUrl)) model,
     ];
     final known = {for (final model in profileModels) model.id};
     final extras = [
@@ -226,7 +234,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
         modelRow(
           id: id,
           title: id,
-          subtitle: l10n.mediaSettingsModelMissing,
+          subtitle: validModelId(id) ? kindName(GenerateKind.image) : l10n.mediaSettingsModelMissing,
           on: true,
           last: service.models.length == 1,
         ),
@@ -316,7 +324,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
           : null,
     );
 
-    final responseFormatRow = service.profile == 'openai-compatible'
+    final responseFormatRow = customCompatible
         ? EngineFieldRow(
             title: l10n.mediaSettingsResponseFormat,
             value: switch (service.responseFormat) {
@@ -335,6 +343,37 @@ class _MediaServiceDetailBody extends ConsumerWidget {
                       onSelect: (value) {
                         if (value is String) unawaited(save(service.copyWith(responseFormat: value)));
                       },
+                    ),
+                  )
+                : null,
+          )
+        : null;
+
+    final customModelsRow = customCompatible
+        ? EngineFieldRow(
+            title: l10n.mediaSettingsModels,
+            value: service.modelsValue,
+            enabled: editable,
+            onTap: editable
+                ? () => unawaited(
+                    editText(
+                      title: l10n.mediaSettingsModels,
+                      current: service.modelsValue,
+                      onSubmit: (value) {
+                        final parsed = <String>[];
+                        final seen = <String>{};
+                        for (final part in value.split(',')) {
+                          final trimmed = part.trim();
+                          if (trimmed.isNotEmpty && seen.add(trimmed)) parsed.add(trimmed);
+                        }
+                        if (parsed.isEmpty) return Future<bool>.value(false);
+                        return save(service.copyWith(models: List.unmodifiable(parsed)));
+                      },
+                      onReset: () => save(
+                        service.copyWith(
+                          models: preset == null ? service.models : List.unmodifiable(preset.models),
+                        ),
+                      ),
                     ),
                   )
                 : null,
@@ -375,12 +414,11 @@ class _MediaServiceDetailBody extends ConsumerWidget {
                   if (!configured) l10n.mediaConfigCheckMissingKey,
                   if (!service.enabled) l10n.mediaConfigCheckDisabled,
                   if (!mediaCatalogReady(catalog)) ?catalogNote,
-                  if (service.models.isEmpty ||
-                      service.models.any((id) => catalog.modelOf(id)?.profile != service.profile))
+                  if (service.models.isEmpty || service.models.any((id) => !validModelId(id)))
                     l10n.mediaConfigCheckModels,
                 ];
                 unawaited(
-                  showDialog<void>(
+                  showAppDialog<void>(
                     context: context,
                     builder: (dialog) => AlertDialog(
                       title: Text(l10n.mediaConfigCheck),
@@ -409,7 +447,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
         ),
         SettingsSection(
           title: l10n.mediaSettingsAdvanced,
-          children: [baseUrlRow, providerRow, keyRefRow, ?responseFormatRow, serviceIdRow],
+          children: [baseUrlRow, providerRow, keyRefRow, ?responseFormatRow, ?customModelsRow, serviceIdRow],
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
@@ -436,7 +474,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
     String title,
   ) async {
     final l10n = context.l10n;
-    final confirmed = await showDialog<bool>(
+    final confirmed = await showAppDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
         title: Text(l10n.mediaSettingsDeleteTitle(title)),
@@ -455,6 +493,7 @@ class _MediaServiceDetailBody extends ConsumerWidget {
       ),
     );
     if (confirmed != true || !context.mounted) return;
+    Feel.thud();
     final defaultsField = FieldRef(ns, const ['defaults']);
     final nextDefaults = mediaDefaultsClearedFor(settings.valueOf(defaultsField), service.id);
     final editor = ref.read(engineSettingsProvider.notifier).edit(settings);

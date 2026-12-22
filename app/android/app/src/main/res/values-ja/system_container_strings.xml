@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="service_quit">終了</string>
+    <string name="quit_title">DSH Go とコンテナを終了しますか？</string>
+    <string name="quit_message">ローカルエンジンとシステムコンテナを停止してアプリを終了します。コンテナ内のサービスも停止します。</string>
+    <string name="quit_confirm">終了</string>
+    <string name="quit_cancel">キャンセル</string>
+    <string name="quit_progress">エンジンとシステムコンテナを停止中…</string>
+    <string name="quit_container_failed">システムコンテナを終了できませんでした</string>
+</resources>
