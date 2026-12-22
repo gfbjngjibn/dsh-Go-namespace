@@ -3,7 +3,7 @@
 //
 //   dshns start  --name N --state DIR --rootfs DIR --uid U --gid G [--groups G1,G2...] --range BASE:COUNT
 //                [--bind HOST:GUEST[:ro]]... [--storage IMG --storage-size BYTES] [--level LEVEL]
-//   dshns exec   --name N --state DIR [--cwd DIR] [--phone-socket NAME] [--siwc-socket NAME] [--level LEVEL] -- ARGV...
+//   dshns exec   --name N --state DIR [--cwd DIR] [--level LEVEL] -- ARGV...
 //   dshns stop   --name N --state DIR [--timeout SECONDS]
 //   dshns status --name N --state DIR
 //   dshns run    (start's options) -- ARGV
@@ -54,7 +54,6 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -104,8 +103,6 @@ static struct {
   int ngroups;
   struct bind binds[64];
   int nbinds, timeout;
-  const char *phone_socket;  // per-launch abstract guest name
-  const char *siwc_socket;
   const char *level;   // the app's SELinux level, for the programs the container runs
   char **argv;
 } opt = {.cwd = "/", .timeout = 60};
@@ -1058,140 +1055,6 @@ static int open_state(const char *name, int flags) {
   return fd;
 }
 
-// Unix bridges --------------------------------------------------------------
-// Keep peer checks in both directions. Guest and app now share the abstract
-// socket namespace: the guest uses the launch name and the app adds ".app".
-static void relay_all(int fd, const char *buf, size_t len) {
-  while (len > 0) {
-    ssize_t n = write(fd, buf, len);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return;
-    }
-    buf += n;
-    len -= (size_t)n;
-  }
-}
-
-static void relay_stream(int a, int b) {
-  char buf[65536];
-  struct pollfd fds[2] = {{.fd = a, .events = POLLIN}, {.fd = b, .events = POLLIN}};
-  while (fds[0].fd >= 0 || fds[1].fd >= 0) {
-    if (poll(fds, 2, -1) < 0) {
-      if (errno == EINTR)
-        continue;
-      break;
-    }
-    for (int i = 0; i < 2; i++) {
-      if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR)))
-        continue;
-      int from = fds[i].fd, to = i == 0 ? b : a;
-      ssize_t n = read(from, buf, sizeof(buf));
-      if (n > 0) {
-        relay_all(to, buf, (size_t)n);
-        continue;
-      }
-      if (n < 0 && errno == EINTR)
-        continue;
-      shutdown(to, SHUT_WR);
-      fds[i].fd = -1;  // stop polling this read side, even when POLLHUP is level-triggered
-    }
-  }
-}
-
-// Only the app creates these endpoint names. Keep the privileged launch option
-// scoped to the phone service, even if more services later share the transport.
-static int phone_name_ok(const char *name) {
-  const char prefix[] = "dsh-app.phone.";
-  size_t n = sizeof(prefix) - 1;
-  return strncmp(name, prefix, n) == 0 && strlen(name + n) == 16 &&
-         strspn(name + n, "0123456789abcdef") == 16;
-}
-
-static int siwc_name_ok(const char *name) {
-  const char prefix[] = "dsh-app.siwc.";
-  if (strncmp(name, prefix, sizeof(prefix) - 1) != 0)
-    return 0;
-  const char *uuid = name + sizeof(prefix) - 1;
-  if (strlen(uuid) != 36 || uuid[14] != '4' || !strchr("89ab", uuid[19]))
-    return 0;
-  for (int i = 0; i < 36; i++) {
-    int dash = i == 8 || i == 13 || i == 18 || i == 23;
-    if (dash ? uuid[i] != '-' : !strchr("0123456789abcdef", uuid[i]))
-      return 0;
-  }
-  return 1;
-}
-
-static socklen_t unix_address(struct sockaddr_un *addr, const char *name) {
-  size_t n = strlen(name);
-  addr->sun_family = AF_UNIX;
-  memcpy(addr->sun_path + 1, name, n);
-  return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
-}
-
-static int same_uid_peer(int fd) {
-  struct ucred peer;
-  socklen_t size = sizeof(peer);
-  return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && size == sizeof(peer) && peer.uid == getuid();
-}
-
-// Already running as the app in the host netns. Check the listening peer before
-// copying the guest's hello: another UID might bind the name after an app exit.
-static int connect_unix(const char *name) {
-  struct sockaddr_un addr = {0};
-  socklen_t len = unix_address(&addr, name);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd >= 0 && (connect(fd, (struct sockaddr *)&addr, len) < 0 || !same_uid_peer(fd))) {
-    close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-static void relay_serve(int lfd, const char *name, int alive) {
-  char endpoint[80];
-  snprintf(endpoint, sizeof(endpoint), "%s.app", name);
-  pid_t server = getpid();
-  signal(SIGCHLD, SIG_IGN);
-  struct pollfd pfd[2] = {{.fd = lfd, .events = POLLIN}, {.fd = alive, .events = POLLIN}};
-  for (;;) {
-    if (poll(pfd, 2, -1) < 0) {
-      if (errno == EINTR)
-        continue;
-      break;
-    }
-    if (pfd[1].revents)
-      break;
-    if (!(pfd[0].revents & POLLIN))
-      continue;
-    int client = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-    if (client < 0) {
-      if (errno == EINTR)
-        continue;
-      break;
-    }
-    if (!same_uid_peer(client)) {
-      close(client);
-      continue;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-      close(lfd);
-      close(alive);
-      if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != server)
-        _exit(EXIT_FAIL);
-      int upstream = connect_unix(endpoint);
-      if (upstream >= 0)
-        relay_stream(client, upstream);
-      _exit(0);
-    }
-    close(client);
-  }
-  close(lfd);
-}
-
 // What uninstalling the app (or clearing its storage) deletes, from several
 // corners of its data: once one is gone, the files under the container are
 // going away and its uid may soon be another app's. Only those there at the
@@ -1515,60 +1378,6 @@ static int init_groups(pid_t pid, gid_t *out, int max) {
   return n;
 }
 
-// The host id the container's root maps to (MAP: uid_map or gid_map, "0 ID 1"):
-// the app's. (unsigned)-1 when unreadable.
-static unsigned mapped_root(pid_t pid, const char *map) {
-  char path[64], line[128];
-  unsigned inside, outside;
-  snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, map);
-  if (read_line(path, line, sizeof(line)) < 0 || sscanf(line, "%u %u", &inside, &outside) != 2 || inside != 0)
-    return (unsigned)-1;
-  return outside;
-}
-
-// Reserve the per-launch name before starting the guest. The wrapper keeps
-// the bound fd (CLOEXEC) for the whole run, including if the listener dies.
-static void unix_relay(pid_t init, const int alive[2], const char *name) {
-  uid_t uid = mapped_root(init, "uid_map");
-  gid_t gid = mapped_root(init, "gid_map");
-  if (uid == (uid_t)-1 || gid == (gid_t)-1 || uid == 0 || gid == 0)
-    die("Unix relay: cannot identify the app from container init");
-  struct sockaddr_un addr = {0};
-  socklen_t len = unix_address(&addr, name);
-  int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, len) < 0)
-    die("Unix relay: bind container socket: %s", strerror(errno));
-
-  int ready[2];
-  if (pipe2(ready, O_CLOEXEC) < 0)
-    die("Unix relay: pipe: %s", strerror(errno));
-  pid_t pid = fork();
-  if (pid < 0)
-    die("Unix relay: fork: %s", strerror(errno));
-  if (pid == 0) {
-    close(alive[1]);
-    close(ready[0]);
-    if (setgroups(0, NULL) < 0 || setresgid(gid, gid, gid) < 0 || setresuid(uid, uid, uid) < 0)
-      die("Unix relay: assume app credentials: %s", strerror(errno));
-    if (listen(lfd, 16) < 0)
-      die("Unix relay: listen: %s", strerror(errno));
-    if (write(ready[1], "1", 1) != 1)
-      _exit(EXIT_FAIL);
-    close(ready[1]);
-    relay_serve(lfd, name, alive[0]);
-    _exit(0);
-  }
-  close(ready[1]);
-  char ok;
-  ssize_t n;
-  do {
-    n = read(ready[0], &ok, 1);
-  } while (n < 0 && errno == EINTR);
-  close(ready[0]);
-  if (n != 1)
-    die("Unix relay failed to start");
-}
-
 static volatile sig_atomic_t got_signal;
 static void on_signal(int sig) { got_signal = sig; }
 
@@ -1586,20 +1395,6 @@ static int cmd_exec(void) {
   if (cg_join(dir, getpid()) < 0)
     say("join %s: %s", dir, strerror(errno));
   ksu_guard();
-
-  // The relays' lifeline: its write end stays open in this process alone
-  // (CLOEXEC keeps it from the guest command) and closes when we exit,
-  // however we exit.
-  int alive[2] = {-1, -1};
-  if (opt.phone_socket || opt.siwc_socket) {
-    if (pipe2(alive, O_CLOEXEC) < 0)
-      die("relay: pipe: %s", strerror(errno));
-    if (opt.phone_socket)
-      unix_relay(init, alive, opt.phone_socket);
-    if (opt.siwc_socket)
-      unix_relay(init, alive, opt.siwc_socket);
-    close(alive[0]);
-  }
 
   // The groups the container's processes have: its init's, set at start.
   gid_t groups[32];
@@ -1881,15 +1676,7 @@ int main(int argc, char **argv) {
       opt.storage_size = number(v, "storage size");
     else if (!strcmp(a, "--timeout"))
       opt.timeout = number(v, "timeout");
-    else if (!strcmp(a, "--phone-socket")) {
-      if (!phone_name_ok(v))
-        die("bad phone socket name");
-      opt.phone_socket = v;
-    } else if (!strcmp(a, "--siwc-socket")) {
-      if (!siwc_name_ok(v))
-        die("bad SIWC socket name");
-      opt.siwc_socket = v;
-    } else if (!strcmp(a, "--range")) {
+    else if (!strcmp(a, "--range")) {
       char buf[64];
       snprintf(buf, sizeof(buf), "%s", v);
       char *colon = strchr(buf, ':');

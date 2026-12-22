@@ -93,7 +93,7 @@ class DshProcess(
      * [binds] are extra proot `-b host:guest` mounts, inserted before the guest command.
      * [safe] boots the rescue profile instead of `web` (see [SafeMode.profileArg]).
      */
-    fun start(guestEnv: Map<String, String>, binds: List<String> = emptyList(), safe: Boolean = false, phone: PhoneGuest.Endpoint? = null, directEngine: Boolean = false, directFailed: Boolean = false, searchOverlay: Boolean = false, authOverlay: Boolean = false, speechOverlay: Boolean = false, tawcEngine: Boolean = false, tawcFailed: Boolean = false, siwcSocket: String? = null, onLaunchMethod: ((Boolean) -> Unit)? = null) {
+    fun start(guestEnv: Map<String, String>, binds: List<String> = emptyList(), safe: Boolean = false, phone: Boolean = false, directEngine: Boolean = false, directFailed: Boolean = false, searchOverlay: Boolean = false, authOverlay: Boolean = false, speechOverlay: Boolean = false, tawcEngine: Boolean = false, tawcFailed: Boolean = false, onLaunchMethod: ((Boolean) -> Unit)? = null) {
         check(process == null) { "already started" }
         // The system container (already running: the caller started it) wins over tawcroot and Direct.
         exec = if (SystemExec.wanted(systemLaunch, safe)) SystemExec(listener) else null
@@ -168,7 +168,7 @@ class DshProcess(
                 val selected = SafeMode.profileArg(arg, safe)
                 if (selected != null) profileSelected = true
                 // Phone control: add its --patch overlay to `dsh web` (never in safe mode).
-                val withPhone = if (phone != null && !safe && !phoneMounted) PhoneGuest.launchArg(selected ?: arg) else null
+                val withPhone = if (phone && !safe && !phoneMounted) PhoneGuest.launchArg(selected ?: arg) else null
                 if (withPhone != null) phoneMounted = true
                 val withSearch = if (searchPending) SessionSearchGuest.launchArg(withPhone ?: selected ?: arg) else null
                 if (withSearch != null) searchPending = false
@@ -212,8 +212,7 @@ class DshProcess(
             env.clear()
             env.putAll(plan.environment)
         } else if (system) {
-            val phoneSocket = if (phoneMounted) phone?.abstractName else null
-            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv, phoneSocket, siwcSocket))
+            builder.command(SystemContainer.execCommand(SystemContainer.layout(context), argv))
             env.clear()
             env["PATH"] = "/system/bin:/system/xbin"
         }

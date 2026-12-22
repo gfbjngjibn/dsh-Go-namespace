@@ -181,22 +181,6 @@ class SystemContainerTest {
             "--cwd", "/root/workspace", "--level", LEVEL, "--") + guest, shellWords(command[4]))
     }
 
-    @Test fun execOffersThisLaunchsPhoneSocketToTheContainer() {
-        val proot = listOf("/lib/libproot.so", "--rootfs=/r", "--cwd=/root/workspace") + guest
-        val name = "dsh-app.phone.0123456789abcdef"
-        val command = SystemContainer.execCommand(layout, proot, name)
-        assertEquals(listOf("/data/app/x/lib/arm64/libdshns.so", "exec", "--name", "dsh", "--state", "/data/user/0/app/files/system/state",
-            "--cwd", "/root/workspace", "--level", LEVEL, "--phone-socket", name, "--") + guest, shellWords(command[4]))
-    }
-
-    @Test fun siwcRelayCanStartIndependentlyOfThePhoneBridge() {
-        val name = "dsh-app.siwc.983a2a22-265a-4a73-923a-c0b76bb15273"
-        val command = SystemContainer.execCommand(layout, listOf("--cwd=/root") + guest, siwcSocket = name)
-        val args = shellWords(command[4])
-        assertEquals(listOf("--siwc-socket", name, "--") + guest, args.dropWhile { it != "--siwc-socket" })
-        assertFalse("--phone-socket" in args)
-    }
-
     @Test fun startWithoutGroupsOrStorageLeavesThemOut() {
         val args = SystemContainer.startArgs(layout, prootRootfs, emptyList(), 10346, 10346, emptyList())
         assertFalse(args.contains("--groups"))

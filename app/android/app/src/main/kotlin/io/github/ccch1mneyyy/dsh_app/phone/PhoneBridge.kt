@@ -2,6 +2,7 @@ package io.github.ccch1mneyyy.dsh_app.phone
 
 import android.net.LocalServerSocket
 import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
@@ -24,13 +25,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
- * The phone bridge: a unix-domain socket in the abstract namespace that the guest relay
- * connects to. proot passes abstract addresses through untranslated (filesystem socket paths are
- * rewritten into the rootfs and may exceed sun_path), so a Node process inside proot reaches it.
+ * System Ubuntu connects through the app-private phone directory. Only the mapped app UID
+ * can replace its listener, even after a crash. PRoot uses the abstract namespace instead
+ * because it rewrites filesystem socket paths, which may then exceed sun_path.
  *
  * Every connection must come from this app's uid (SO_PEERCRED) and start with a hello line
  * carrying this launch's token; then it is MCP over newline-delimited JSON-RPC, served by
- * [McpServer]. A per-launch random socket name keeps other apps from squatting it.
+ * [McpServer].
  *
  * Fallback: loopback TCP + token, opened only when asked (see [PhoneControl]); the
  * peer uid is checked through /proc/net/tcp when readable. Any app can reach loopback, so this
@@ -52,6 +53,7 @@ class PhoneBridge(
     class EndWork(val reply: String, val finish: () -> Unit)
     @Volatile private var running = false
     private var local: LocalServerSocket? = null
+    private var fileSocket: LocalSocket? = null // Owns the fd borrowed by LocalServerSocket.
     private var tcp: ServerSocket? = null
     private val open = Collections.synchronizedSet(HashSet<Closeable>())
     private val calls = Executors.newCachedThreadPool { r -> Thread(r, "dsh-phone-call").apply { isDaemon = true } }
@@ -77,33 +79,45 @@ class PhoneBridge(
     /** Connections that passed uid + token since [start] (DSH's probe plus the serving relay). */
     val authenticatedConnections: Int get() = authed.get()
 
-    /** The system container authenticates Unix peers and therefore always requires the abstract listener. */
+    private fun bindPrivate(path: File): LocalServerSocket {
+        val socket = LocalSocket()
+        try {
+            socket.bind(LocalSocketAddress(path.path, LocalSocketAddress.Namespace.FILESYSTEM))
+            return LocalServerSocket(socket.fileDescriptor).also { fileSocket = socket }
+        } catch (e: Exception) {
+            socket.close()
+            throw e
+        }
+    }
+
     @Synchronized
-    fun start(withTcp: Boolean, unixOnly: Boolean): PhoneGuest.Endpoint {
+    fun start(withTcp: Boolean, systemRoot: File?): PhoneGuest.Endpoint {
         stop()
         val token = hex(32)
         var name: String? = null
-        var lastError: Exception? = null
-        for (attempt in 0 until 3) {
-            val candidate = "dsh-app.phone." + hex(8)
-            try {
-                // dshns reserves the unsuffixed guest name and verifies both UIDs.
-                local = bindLocal(if (unixOnly) "$candidate.app" else candidate)
-                name = candidate
-                break
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        if (unixOnly && name == null) throw java.io.IOException("cannot open the phone bridge Unix socket", lastError)
-        if (name == null) log("[dsh-app] phone bridge: abstract socket failed (${lastError?.message}); TCP only")
         var port: Int? = null
-        if (!unixOnly && (withTcp || name == null)) {
-            tcp = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).also { port = it.localPort }
+        if (systemRoot != null) {
+            local = bindPrivate(PhoneGuest.socketFile(systemRoot))
+        } else {
+            var lastError: Exception? = null
+            for (attempt in 0 until 3) {
+                val candidate = "dsh-app.phone." + hex(8)
+                try {
+                    local = bindLocal(candidate)
+                    name = candidate
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            if (name == null) log("[dsh-app] phone bridge: abstract socket failed (${lastError?.message}); TCP only")
+            if (withTcp || name == null) {
+                tcp = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).also { port = it.localPort }
+            }
         }
         running = true
         authed.set(0)
-        val ep = PhoneGuest.Endpoint(name, port, token, unixOnly)
+        val ep = PhoneGuest.Endpoint(name, port, token, unixOnly = systemRoot != null)
         endpoint = ep
         local?.let { s -> thread(name = "dsh-phone-accept", isDaemon = true) { acceptLocal(s, token) } }
         tcp?.let { s -> thread(name = "dsh-phone-accept-tcp", isDaemon = true) { acceptTcp(s, token) } }
@@ -137,6 +151,8 @@ class PhoneBridge(
             runCatching { s.close() }
         }
         local = null
+        fileSocket?.let { runCatching { it.close() } }
+        fileSocket = null
         tcp?.let { runCatching { it.close() } }
         tcp = null
         synchronized(open) {

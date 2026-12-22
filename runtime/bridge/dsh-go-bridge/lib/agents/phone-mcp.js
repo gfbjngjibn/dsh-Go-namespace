@@ -239,6 +239,8 @@ export class PhoneMcpProxy {
     try { parsed = JSON.parse(raw); }
     catch { return null; }
     if (!parsed || typeof parsed !== 'object' || typeof parsed.token !== 'string' || !parsed.token) return null;
+    // System Ubuntu shares the app-private phone directory with Android.
+    if (parsed.unixPath) return { token: parsed.token, targets: [{ path: parsed.unixPath }] };
     const targets = [];
     if (typeof parsed.abstract === 'string' && parsed.abstract) targets.push({ path: `\0${parsed.abstract}` });
     if (Number.isInteger(parsed.tcpPort) && parsed.tcpPort > 0 && parsed.tcpPort <= 65535) {

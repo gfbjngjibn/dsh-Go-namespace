@@ -799,7 +799,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 // Only the installed native endpoint may advertise SIWC for this launch.
                 env.remove(SiwcStoreBridge.ENV)
                 val launchStore = if (authOverlay && AppAuthGuest.writeSiwcFiles(app, installer.rootfs)) {
-                    try { SiwcStoreBridge.start(app, system = SystemExec.wanted(system, safe)) } catch (_: Exception) { null }
+                    try { SiwcStoreBridge.start(app) } catch (_: Exception) { null }
                 } else null
                 siwcStore = launchStore
                 if (launchStore != null) env[SiwcStoreBridge.ENV] = launchStore.endpoint
@@ -845,14 +845,14 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 val tawc = tawcEngine()
                 p.systemLaunch = system
                 p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
-                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed, siwcSocket = launchStore?.address) { actualDirect ->
+                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(
-                        installer.rootfs, storage, phone != null && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
+                        installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
                         nativeLocale = if (AppStrings.isEnglish(app)) "en" else "zh-CN", systemEngine = p.system,
                     )
                 }
-                if (phone != null) PhoneControl.get(app).launched(p.phoneMounted)
+                if (phone) PhoneControl.get(app).launched(p.phoneMounted)
             } catch (e: Throwable) {
                 siwcStore?.close()
                 // Keep ownership while the old UID sweep runs, including a

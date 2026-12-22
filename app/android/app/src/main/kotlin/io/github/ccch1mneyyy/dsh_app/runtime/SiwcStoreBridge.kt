@@ -28,11 +28,10 @@ import kotlin.concurrent.thread
 /** One request per connection, same UID only, with no TCP fallback. See siwc/store.mjs. */
 internal class SiwcStoreBridge private constructor(
     private val directory: File,
-    val address: String,
+    private val address: String,
     private val secret: ByteArray,
-    system: Boolean,
 ) : AutoCloseable {
-    private val server = LocalServerSocket(if (system) "$address.app" else address)
+    private val server = LocalServerSocket(address)
     @Volatile private var closed = false
     private var active: LocalSocket? = null
 
@@ -129,10 +128,10 @@ internal class SiwcStoreBridge private constructor(
     companion object {
         const val ENV = "DSH_APP_SIWC_SOCKET_SECRET"
 
-        fun start(context: Context, system: Boolean): SiwcStoreBridge {
+        fun start(context: Context): SiwcStoreBridge {
             val address = "dsh-app.siwc." + UUID.randomUUID()
             val secret = ByteArray(32).also(SecureRandom()::nextBytes)
-            return SiwcStoreBridge(context.noBackupFilesDir, address, secret, system).also { bridge ->
+            return SiwcStoreBridge(context.noBackupFilesDir, address, secret).also { bridge ->
                 try {
                     thread(name = "dsh-siwc-store", isDaemon = true) { bridge.serve() }
                 } catch (error: Exception) {

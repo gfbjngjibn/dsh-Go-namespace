@@ -253,15 +253,10 @@ object SystemContainer {
         containerArgs(layout, "run", uid, gid, groups, storageSize) + listOf("--bind", "${File(prootRootfs, "root").path}:/root", "--",
             "/usr/bin/bash", "-c", script)
 
-    /**
-     * `dshns exec` of a proot argv's guest command, run as the container's root at its cwd.
-     * The engine shares Android loopback. The Unix relays check both peers' UIDs.
-     */
-    fun execCommand(layout: Layout, prootArgv: List<String>, phoneSocket: String? = null, siwcSocket: String? = null): List<String> {
+    /** Run the guest command as container root. Both app sockets are reachable directly. */
+    fun execCommand(layout: Layout, prootArgv: List<String>): List<String> {
         val guest = guest(prootArgv)
-        val phone = if (phoneSocket != null) listOf("--phone-socket", phoneSocket) else emptyList()
-        val siwc = if (siwcSocket != null) listOf("--siwc-socket", siwcSocket) else emptyList()
-        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level) + phone + siwc + listOf("--") + guest.argv)
+        return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level, "--") + guest.argv)
     }
 
     /**

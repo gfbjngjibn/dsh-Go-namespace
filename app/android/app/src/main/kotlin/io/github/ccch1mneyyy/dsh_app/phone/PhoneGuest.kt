@@ -4,6 +4,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * The DSH side of phone control, written into the rootfs by the app at every engine start
@@ -26,6 +27,7 @@ object PhoneGuest {
     const val SKILLS = "$GUEST_DIR/skills.mjs"
     const val PATCH = "$GUEST_DIR/phone.patch.yml"
     const val STATE_DIR = "/var/lib/dsh-app/phone"
+    const val SOCKET = "$STATE_DIR/bridge.sock"
     const val CONFIG = "$STATE_DIR/bridge.json"
 
     /** Where the overlay goes in the launch command: right after the app's own overlay, else after `dsh web`. */
@@ -135,6 +137,7 @@ export function apply(ctx) {
         linkedMapOf(
             "v" to 1,
             "abstract" to endpoint.abstractName,
+            "unixPath" to SOCKET.takeIf { endpoint.unixOnly },
             "tcpPort" to endpoint.tcpPort,
             "token" to endpoint.token,
         ),
@@ -171,6 +174,14 @@ export function apply(ctx) {
         } else DIAGNOSTICS_PRESET_YAML
     }
 
+    /** The shared directory must be private before the listener is published. */
+    fun socketFile(rootfs: File): File {
+        realDir(guestFile(rootfs, STATE_DIR), ownerOnly = true)
+        val file = guestFile(rootfs, SOCKET)
+        Files.deleteIfExists(file.toPath()) // Stale socket after an unclean app exit.
+        return file
+    }
+
     /** Writes this launch's socket name and token, owner-only. */
     fun writeConfig(rootfs: File, endpoint: Endpoint) {
         val dir = realDir(guestFile(rootfs, STATE_DIR), ownerOnly = true)
@@ -180,6 +191,7 @@ export function apply(ctx) {
     fun clearConfig(rootfs: File) {
         try {
             guestFile(rootfs, CONFIG).delete()
+            guestFile(rootfs, SOCKET).delete()
         } catch (_: Exception) {
         }
     }
@@ -194,12 +206,7 @@ export function apply(ctx) {
     }
 
     private fun restrict(f: File, exec: Boolean) {
-        f.setReadable(false, false)
-        f.setWritable(false, false)
-        f.setExecutable(false, false)
-        f.setReadable(true, true)
-        f.setWritable(true, true)
-        if (exec) f.setExecutable(true, true)
+        Files.setPosixFilePermissions(f.toPath(), PosixFilePermissions.fromString(if (exec) "rwx------" else "rw-------"))
     }
 
     /** Sibling temp file renamed over [file]; owner-only files never exist with wider permissions. */
@@ -218,7 +225,8 @@ export function apply(ctx) {
     }
 
     /**
-     * MCP stdio ⇄ the app's bridge. Tries the abstract unix socket (proot passes abstract
+     * MCP stdio ⇄ the app's bridge. Uses the private file socket in system Ubuntu.
+     * Other launches try the abstract unix socket (proot passes abstract
      * addresses through untranslated), then loopback TCP if this launch offers it. Sends one hello
      * line with the token, then copies bytes both ways. No tool definitions live here: they come
      * from the APK. Written without the dollar sign so the Kotlin raw string needs no escaping.
@@ -242,8 +250,9 @@ try {
   process.exit(1)
 }
 const targets = []
-if (typeof cfg.abstract === 'string' && cfg.abstract) targets.push({ path: '\0' + cfg.abstract, what: 'unix @' + cfg.abstract })
-if (Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0) {
+if (cfg.unixPath) targets.push({ path: cfg.unixPath, what: 'private unix socket' })
+else if (typeof cfg.abstract === 'string' && cfg.abstract) targets.push({ path: '\0' + cfg.abstract, what: 'unix @' + cfg.abstract })
+if (!cfg.unixPath && Number.isInteger(cfg.tcpPort) && cfg.tcpPort > 0) {
   targets.push({ host: '127.0.0.1', port: cfg.tcpPort, what: 'tcp 127.0.0.1:' + cfg.tcpPort })
 }
 

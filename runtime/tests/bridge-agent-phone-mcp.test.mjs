@@ -16,6 +16,7 @@ const DIRECT_SYMBOL = Symbol.for('dsh.go.direct');
 
 function createMockPhoneBridge(t, {
   token = 'bridge-secret-token-64',
+  unixPath,
   tools = [
     { name: 'screen', description: 'Read phone screen', inputSchema: { type: 'object', properties: { image: { type: 'boolean' } } } },
     { name: 'handoff', description: 'Wait for user action', inputSchema: { type: 'object', properties: {} } },
@@ -106,7 +107,9 @@ function createMockPhoneBridge(t, {
   });
 
   const ready = new Promise((resolve, reject) => {
-    server.once('error', reject).listen(0, '127.0.0.1', () => resolve(server.address().port));
+    server.once('error', reject);
+    if (unixPath) server.listen(unixPath, resolve);
+    else server.listen(0, '127.0.0.1', () => resolve(server.address().port));
   });
   t.after(async () => {
     for (const socket of sockets) socket.destroy();
@@ -244,6 +247,23 @@ test('non-Android hosts, HarmonyOS, Safe Mode, and standalone agent-host mount z
   const safeMode = new PhoneMcpProxy({ dataRoot: root, enabled: true, configPath: join(root, 'missing.json') });
   t.after(() => safeMode.close());
   assert.equal(await safeMode.lend(root, 'k2'), null);
+});
+
+test('system Ubuntu lends phone MCP over the private Unix socket without TCP', { skip: process.platform === 'win32' }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'phone-uds-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const unixPath = join(root, 'bridge.sock');
+  const bridge = createMockPhoneBridge(t, { unixPath });
+  await bridge.ready;
+  const configPath = join(root, 'bridge.json');
+  writeFileSync(configPath, JSON.stringify({ unixPath, token: bridge.token }));
+  const proxy = new PhoneMcpProxy({ dataRoot: root, enabled: true, configPath });
+  t.after(() => proxy.close());
+  const loan = await proxy.lend(root, 'uds');
+  const shim = spawnShim(loan.servers[0], t);
+  const init = await shim.request('initialize', { protocolVersion: '2025-11-25' });
+  assert.equal(init.result.protocolVersion, '2025-11-25');
+  assert.equal(bridge.connections, 1);
 });
 
 test('PhoneMcpProxy translates Direct toHost paths, injects caller meta, preserves image blocks, emits progress, and forwards cancel', async t => {
