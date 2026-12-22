@@ -32558,6 +32558,17 @@ class L10nEn extends L10n {
   String get phoneSystemCheckImageMissing => 'This build carries no system image.';
 
   @override
+  String get phoneSystemCheckLandlock => 'Landlock filesystem sandbox (optional)';
+
+  @override
+  String get phoneSystemCheckLandlockOn =>
+      'Landlock is built into the kernel. The command sandbox is checked when the engine starts.';
+
+  @override
+  String get phoneSystemCheckLandlockOff =>
+      'Landlock is disabled in the kernel. Sandboxed commands need another backend. The system container can still start.';
+
+  @override
   String get phoneSystemCheckOptionOn => 'On.';
 
   @override

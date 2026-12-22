@@ -109,20 +109,28 @@ class SystemBackup {
 }
 
 /// One system container requirement (native SystemCheck). [detail] is a stable
-/// code, or the launcher's own failure line for the trial. A [warn] item that is
-/// not ok costs a feature, not the launch.
+/// code, or the launcher's own failure line for the trial. An [optional] item
+/// never blocks the launch.
 class SystemCheckItem {
-  const SystemCheckItem({required this.key, required this.ok, this.detail, this.missing = const []});
+  const SystemCheckItem({
+    required this.key,
+    required this.ok,
+    this.detail,
+    this.missing = const [],
+    this.optional = false,
+  });
 
   factory SystemCheckItem.fromMap(Map<Object?, Object?> map) => SystemCheckItem(
     key: map['key'] as String? ?? '',
     ok: map['ok'] == true,
+    optional: map['optional'] == true,
     detail: map['detail'] as String?,
     missing: [for (final option in map['missing'] as List<Object?>? ?? const []) if (option is String) option],
   );
 
   final String key;
   final bool ok;
+  final bool optional;
   final String? detail;
 
   /// For a `kconfig:` item that is off: the options (without `CONFIG_`) not built in.

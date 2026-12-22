@@ -114,7 +114,7 @@ object GuestSetup {
     // l10n:keep agent prompt
     private const val PROOT_ENVIRONMENT = "Ubuntu 24.04 环境里（proot，免 Root）。这里没有可用的沙箱后端（bubblewrap / Landlock 都不可用），`workspace-write` 沙箱模式一定会被拒绝。"
     // l10n:keep agent prompt
-    private const val SYSTEM_ENVIRONMENT = "Ubuntu 24.04 系统容器里（systemd 管理服务，可用 systemctl；容器内你是 root，宿主上只是本 App 的普通用户，不能提权；与 Android 共用网络，服务请绑定 127.0.0.1，监听 0.0.0.0 可能向外部设备开放）。这里的沙箱可用（Landlock），`workspace-write` 等沙箱模式照常使用。"
+    private const val SYSTEM_ENVIRONMENT = "Ubuntu 24.04 系统容器里（systemd 管理服务，可用 systemctl；容器内你是 root，宿主上只是本 App 的普通用户，不能提权；与 Android 共用网络，服务请绑定 127.0.0.1，监听 0.0.0.0 可能向外部设备开放）。"
     // l10n:keep agent prompt
     private const val PROOT_SANDBOX_ADVICE = "- 需要执行 bash 命令时，直接用 `sandbox_permissions: \"danger-full-access\"` 申请运行，并用一句话写明理由；不要先试沙箱模式。\n"
     private const val APT_LINE_END = "`apt-get update && apt-get install -y <包名>`（需要联网）。"
@@ -185,7 +185,7 @@ object GuestSetup {
         visualReplies: Boolean = true,
         directEngine: Boolean = false,
         nativeLocale: String = "zh-CN",
-        systemEngine: Boolean = false,
+        systemSandbox: SystemContainer.Sandbox? = null,
     ) {
         try {
             val file = File(rootfs, "root/.dsh/AGENTS.md")
@@ -209,12 +209,10 @@ object GuestSetup {
                     "\n- 文件工具、会话目录、@ 引用、AGENTS 和 skills 使用同一个完整绝对路径；该路径在 shell 内也同名可见。旧的 `/root` 路径仍可用于文件工具。shell 的输出不改写，不要删除路径的前缀。\n"
                 }
                 directInstructions.replace("`/root/workspace`", "`${rootfs.canonicalPath}/root/workspace`") + pathNote
-            } else if (systemEngine) {
-                // The container runs outside Android's app sandbox: Landlock enforces there, so
-                // DSH's own sandbox works and the PRoot advice to skip it does not apply. The
-                // system container's text exists in Chinese only, so English gets it too.
+            } else if (systemSandbox != null) {
+                // The system container's briefing is Chinese only, including for English locales.
                 // l10n:keep agent prompt
-                AGENTS_MD.replace(PROOT_ENVIRONMENT, SYSTEM_ENVIRONMENT).replace(PROOT_SANDBOX_ADVICE, "")
+                AGENTS_MD.replace(PROOT_ENVIRONMENT, SYSTEM_ENVIRONMENT + systemSandbox.advice).replace(PROOT_SANDBOX_ADVICE, "")
                     .replace(APT_LINE_END, APT_LINE_END + SYSTEM_EXTRA)
             } else instructions
             val text = environment.replace(

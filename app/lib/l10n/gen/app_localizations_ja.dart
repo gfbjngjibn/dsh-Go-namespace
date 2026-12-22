@@ -31119,6 +31119,15 @@ class L10nJa extends L10n {
   String get phoneSystemCheckImageMissing => 'このビルドにシステムイメージはありません。';
 
   @override
+  String get phoneSystemCheckLandlock => 'Landlock ファイルシステムサンドボックス（任意）';
+
+  @override
+  String get phoneSystemCheckLandlockOn => 'カーネルに Landlock が組み込まれています。エンジンの起動時にコマンドのサンドボックスが使えるか確認します。';
+
+  @override
+  String get phoneSystemCheckLandlockOff => 'カーネルで Landlock が無効です。コマンドのサンドボックスには別のバックエンドが必要です。システムコンテナは起動できます。';
+
+  @override
   String get phoneSystemCheckOptionOn => '有効です。';
 
   @override

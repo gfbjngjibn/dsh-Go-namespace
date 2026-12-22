@@ -31176,6 +31176,16 @@ class L10nKo extends L10n {
   String get phoneSystemCheckImageMissing => '이 빌드에 시스템 이미지가 없습니다.';
 
   @override
+  String get phoneSystemCheckLandlock => 'Landlock 파일 시스템 샌드박스(선택 사항)';
+
+  @override
+  String get phoneSystemCheckLandlockOn => '커널에 Landlock이 포함되어 있습니다. 엔진을 시작할 때 명령 샌드박스 사용 가능 여부를 확인합니다.';
+
+  @override
+  String get phoneSystemCheckLandlockOff =>
+      '커널에서 Landlock이 비활성화되어 있습니다. 명령 샌드박스에는 다른 백엔드가 필요합니다. 시스템 컨테이너는 시작할 수 있습니다.';
+
+  @override
   String get phoneSystemCheckOptionOn => '켜짐';
 
   @override

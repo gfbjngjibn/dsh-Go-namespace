@@ -849,7 +849,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(
                         installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
-                        nativeLocale = if (AppStrings.isEnglish(app)) "en" else "zh-CN", systemEngine = p.system,
+                        nativeLocale = if (AppStrings.isEnglish(app)) "en" else "zh-CN",
+                        systemSandbox = if (p.system) SystemContainer.probeSandbox(app) else null,
                     )
                 }
                 if (phone) PhoneControl.get(app).launched(p.phoneMounted)

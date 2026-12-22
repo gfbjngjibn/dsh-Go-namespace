@@ -44,7 +44,8 @@ class _SystemCheckSheetState extends ConsumerState<SystemCheckSheet> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final items = _items;
-    final passed = items != null && items.isNotEmpty && items.every((item) => item.ok);
+    final requiredItems = items?.where((item) => !item.optional);
+    final passed = requiredItems != null && requiredItems.isNotEmpty && requiredItems.every((item) => item.ok);
     return SafeArea(
       top: false,
       child: Column(
@@ -110,6 +111,7 @@ class _Row extends StatelessWidget {
       'cgroup2' => l10n.phoneSystemCheckCgroup2,
       'launcher' => l10n.phoneSystemCheckLauncher,
       'image' => l10n.phoneSystemCheckImage,
+      'kconfig:SECURITY_LANDLOCK' => l10n.phoneSystemCheckLandlock,
       _ when option != null => 'CONFIG_$option',
       _ => item.key,
     };
@@ -121,10 +123,12 @@ class _Row extends StatelessWidget {
             'cgroup2' => l10n.phoneSystemCheckCgroup2Ok,
             'launcher' => l10n.phoneSystemCheckLauncherOk,
             'image' => item.detail ?? '',
+            'kconfig:SECURITY_LANDLOCK' => l10n.phoneSystemCheckLandlockOn,
             _ when option != null => l10n.phoneSystemCheckOptionOn,
             _ => l10n.phoneSystemCheckKernelOk,
           }
         : switch (item.detail) {
+            'off' when option == 'SECURITY_LANDLOCK' => l10n.phoneSystemCheckLandlockOff,
             'off' when item.missing.isEmpty || item.missing.join() == option => l10n.phoneSystemCheckOptionOff,
             'off' => l10n.phoneSystemCheckOptionMissing(item.missing.map((name) => 'CONFIG_$name').join(', ')),
             'unavailable' => l10n.phoneSystemCheckPidsUnavailable,
@@ -143,16 +147,17 @@ class _Row extends StatelessWidget {
             final String raw => raw,
             null => '',
           };
+    final (icon, color) = switch ((item.ok, item.optional)) {
+      (true, _) => (AppIcons.success, colors.success),
+      (false, true) => (AppIcons.warning, colors.warning),
+      (false, false) => (AppIcons.failed, colors.danger),
+    };
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            item.ok ? AppIcons.success : AppIcons.failed,
-            size: 20,
-            color: item.ok ? colors.success : colors.danger,
-          ),
+          Icon(icon, size: 20, color: color),
           const SizedBox(width: 12),
           Expanded(
             child: Column(

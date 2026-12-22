@@ -30962,7 +30962,7 @@ class L10nZh extends L10n {
   String get phoneSystemCheckTimeout => '检查超时。';
 
   @override
-  String get phoneSystemCheckPassed => '全部满足。';
+  String get phoneSystemCheckPassed => '所有必需条件均已满足。';
 
   @override
   String get phoneSystemCheckError => '检查没能完成，请稍后再试。';
@@ -31018,6 +31018,15 @@ class L10nZh extends L10n {
 
   @override
   String get phoneSystemCheckImageMissing => '这个安装包没有带系统镜像。';
+
+  @override
+  String get phoneSystemCheckLandlock => 'Landlock 文件系统沙箱（可选）';
+
+  @override
+  String get phoneSystemCheckLandlockOn => '内核已编入 Landlock。命令沙箱是否可用会在引擎启动时检测。';
+
+  @override
+  String get phoneSystemCheckLandlockOff => '内核未启用 Landlock。命令沙箱需要其他后端，系统容器仍可启动。';
 
   @override
   String get phoneSystemCheckOptionOn => '已开启。';

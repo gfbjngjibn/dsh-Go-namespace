@@ -43,7 +43,7 @@ class SystemModeTest {
         GuestSetup.writeAgentsMd(root, phoneStorage = false)
         val proot = file.readText()
         assertTrue(proot.contains("一定会被拒绝") && proot.contains("danger-full-access"))
-        GuestSetup.writeAgentsMd(root, phoneStorage = false, systemEngine = true)
+        GuestSetup.writeAgentsMd(root, phoneStorage = false, systemSandbox = SystemContainer.Sandbox.LANDLOCK)
         val system = file.readText()
         assertTrue(system.contains("系统容器里") && system.contains("沙箱可用（Landlock）"))
         assertFalse(system.contains("一定会被拒绝") || system.contains("danger-full-access") || system.contains("proot，免 Root"))
@@ -57,6 +57,24 @@ class SystemModeTest {
         assertFalse(system.contains("10.213.0.2") || system.contains("跑不起容器"))
         GuestSetup.writeAgentsMd(root, phoneStorage = false)
         assertEquals(proot, file.readText())
+    }
+
+    @Test fun systemBriefingTracksTheRunnerAndDoesNotAssumeLandlockOnFailure() {
+        val root = temporary.newFolder()
+        val file = File(root, "root/.dsh/AGENTS.md")
+        fun briefing(status: String, exit: Int? = 0): String {
+            val sandbox = SystemContainer.sandboxResult(listOf("[dshns] exec pid=5", "dsh-sandbox=$status"), exit)
+            GuestSetup.writeAgentsMd(root, phoneStorage = false, systemSandbox = sandbox)
+            return file.readText().also { assertFalse(it.contains("一定会被拒绝")) }
+        }
+        assertTrue(briefing("bwrap").contains("沙箱可用（bubblewrap）"))
+        assertTrue(briefing("full").contains("沙箱可用（Landlock）"))
+        assertTrue(briefing("partial").contains("部分文件系统限制"))
+        val unavailable = briefing("unusable")
+        assertTrue(unavailable.contains("命令沙箱不可用") && unavailable.contains("danger-full-access"))
+        assertFalse(unavailable.contains("沙箱可用"))
+        assertTrue(briefing("full", null).contains("SANDBOX_UNAVAILABLE"))
+        assertTrue(briefing("unexpected").contains("状态未知"))
     }
 
     @Test fun everyUserCanReadResolvConfEvenWhenItWasOwnerOnly() {

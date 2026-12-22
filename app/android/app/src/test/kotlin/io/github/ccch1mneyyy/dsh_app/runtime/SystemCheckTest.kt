@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SystemCheckTest {
+    @Test fun landlockIsInformationalEvenWhenOffOrUnknown() {
+        val on = SystemCheck.landlock(listOf("CONFIG_SECURITY_LANDLOCK=y"), true)
+        assertTrue(on.ok && on.optional)
+        val off = SystemCheck.landlock(listOf("# CONFIG_SECURITY_LANDLOCK is not set"), true)
+        assertFalse(off.ok)
+        assertEquals(SystemCheck.OFF, off.detail)
+        assertEquals(true, off.toMap()["optional"])
+        val unknown = SystemCheck.landlock(emptyList(), true)
+        assertEquals(SystemCheck.UNSUPPORTED, unknown.detail)
+        assertTrue(unknown.optional)
+        assertFalse(SystemCheck.kernelOptions(emptyList(), true).any { it.optional })
+    }
+
     @Test fun trialPassesWhenSuRunsAsTheAppOrNotAtAll() {
         val ok = SystemCheck.trialResult(listOf("su-uid 10346"))
         assertTrue(ok.ok)

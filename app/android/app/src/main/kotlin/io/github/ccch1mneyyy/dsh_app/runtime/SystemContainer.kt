@@ -259,6 +259,48 @@ object SystemContainer {
         return su(dshns(layout, "exec", "--cwd", guest.cwd, "--level", layout.level, "--") + guest.argv)
     }
 
+    enum class Sandbox(val advice: String) {
+        // l10n:keep agent prompt
+        BWRAP("这里的命令沙箱可用（bubblewrap），按会话权限使用 `workspace-write` 等模式。"),
+        // l10n:keep agent prompt
+        LANDLOCK("这里的命令沙箱可用（Landlock），按会话权限使用 `workspace-write` 等模式。"),
+        // l10n:keep agent prompt
+        PARTIAL("Landlock 仅能执行部分文件系统限制。可按会话权限使用 `workspace-write`，不要假设写入限制完整。"),
+        // l10n:keep agent prompt
+        UNAVAILABLE("这里的命令沙箱不可用。需要运行 Bash 时，按会话权限申请 `danger-full-access` 并说明理由。"),
+        // l10n:keep agent prompt
+        UNKNOWN("命令沙箱状态未知。按会话权限执行，遇到 `SANDBOX_UNAVAILABLE` 时再申请 `danger-full-access` 并说明理由。"),
+    }
+
+    // Match dsh-sandbox-local's Linux order and read-only trial, using the bundled profile and
+    // Landlock probe under the same dshns exec as the engine. This only informs the briefing.
+    private const val SANDBOX_PROBE =
+        "import { spawnSync } from 'node:child_process';" +
+        "import { bwrapProfileArgs } from '@deepseek-ai/dsh-util-bwrap';" +
+        "import { probe } from '@deepseek-ai/node-addon-system/landlock-run';" +
+        "const args = bwrapProfileArgs({mode: 'read-only', workspaceRoot: '/'});" +
+        "const bwrap = spawnSync('bwrap', [...args, '--', 'true'], {stdio: 'ignore', timeout: 2000});" +
+        "console.log('dsh-sandbox=' + (bwrap.status === 0 ? 'bwrap' : probe()));"
+
+    fun probeSandbox(context: Context): Sandbox {
+        val layout = layout(context)
+        val command = dshns(layout, "exec", "--cwd", "/opt/dsh", "--level", layout.level, "--",
+            "/opt/node/bin/node", "--input-type=module", "-e", SANDBOX_PROBE)
+        val result = RootShell.run(su(command), keepStdin = true, timeoutMs = 5_000)
+        return sandboxResult(result.lines, result.exitCode)
+    }
+
+    internal fun sandboxResult(lines: List<String>, exitCode: Int?): Sandbox {
+        if (exitCode != 0) return Sandbox.UNKNOWN
+        return when (lines.firstOrNull { it.startsWith("dsh-sandbox=") }) {
+            "dsh-sandbox=bwrap" -> Sandbox.BWRAP
+            "dsh-sandbox=full" -> Sandbox.LANDLOCK
+            "dsh-sandbox=partial" -> Sandbox.PARTIAL
+            "dsh-sandbox=unusable" -> Sandbox.UNAVAILABLE
+            else -> Sandbox.UNKNOWN
+        }
+    }
+
     /**
      * Starts the container unless it runs (blocking, seconds). One started with other binds,
      * from another runtime or by another launcher, is shut down and started again: its mounts

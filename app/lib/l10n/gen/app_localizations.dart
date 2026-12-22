@@ -56684,7 +56684,7 @@ abstract class L10n {
   /// No description provided for @phoneSystemCheckPassed.
   ///
   /// In zh, this message translates to:
-  /// **'全部满足。'**
+  /// **'所有必需条件均已满足。'**
   String get phoneSystemCheckPassed;
 
   /// No description provided for @phoneSystemCheckError.
@@ -56794,6 +56794,24 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'这个安装包没有带系统镜像。'**
   String get phoneSystemCheckImageMissing;
+
+  /// No description provided for @phoneSystemCheckLandlock.
+  ///
+  /// In zh, this message translates to:
+  /// **'Landlock 文件系统沙箱（可选）'**
+  String get phoneSystemCheckLandlock;
+
+  /// No description provided for @phoneSystemCheckLandlockOn.
+  ///
+  /// In zh, this message translates to:
+  /// **'内核已编入 Landlock。命令沙箱是否可用会在引擎启动时检测。'**
+  String get phoneSystemCheckLandlockOn;
+
+  /// No description provided for @phoneSystemCheckLandlockOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'内核未启用 Landlock。命令沙箱需要其他后端，系统容器仍可启动。'**
+  String get phoneSystemCheckLandlockOff;
 
   /// No description provided for @phoneSystemCheckOptionOn.
   ///

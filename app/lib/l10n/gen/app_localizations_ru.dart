@@ -33876,6 +33876,17 @@ class L10nRu extends L10n {
   String get phoneSystemCheckImageMissing => 'В этой сборке нет образа системы.';
 
   @override
+  String get phoneSystemCheckLandlock => 'Песочница файловой системы Landlock (необязательно)';
+
+  @override
+  String get phoneSystemCheckLandlockOn =>
+      'Landlock встроен в ядро. Доступность песочницы для команд проверяется при запуске движка.';
+
+  @override
+  String get phoneSystemCheckLandlockOff =>
+      'Landlock отключён в ядре. Для изоляции команд нужен другой механизм. Системный контейнер можно запустить.';
+
+  @override
   String get phoneSystemCheckOptionOn => 'Включено.';
 
   @override

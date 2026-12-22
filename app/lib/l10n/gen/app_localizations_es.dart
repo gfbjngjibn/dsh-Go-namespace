@@ -32958,6 +32958,17 @@ class L10nEs extends L10n {
   String get phoneSystemCheckImageMissing => 'Esta versión no incluye una imagen del sistema.';
 
   @override
+  String get phoneSystemCheckLandlock => 'Aislamiento del sistema de archivos con Landlock (opcional)';
+
+  @override
+  String get phoneSystemCheckLandlockOn =>
+      'El kernel incluye Landlock. Al iniciar el motor se comprueba si se pueden aislar los comandos.';
+
+  @override
+  String get phoneSystemCheckLandlockOff =>
+      'Landlock está desactivado en el kernel. Para aislar los comandos se necesita otro backend. El contenedor del sistema puede iniciarse.';
+
+  @override
   String get phoneSystemCheckOptionOn => 'Activado.';
 
   @override

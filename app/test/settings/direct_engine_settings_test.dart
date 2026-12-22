@@ -390,10 +390,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.systemChanges, isEmpty);
 
-    bridge.systemCheck = const [SystemCheckItem(key: 'root', ok: true), SystemCheckItem(key: 'trial', ok: true)];
+    bridge.systemCheck = [
+      const SystemCheckItem(key: 'root', ok: true),
+      const SystemCheckItem(key: 'trial', ok: true),
+      SystemCheckItem.fromMap({'key': 'kconfig:SECURITY_LANDLOCK', 'ok': false, 'detail': 'off', 'optional': true}),
+    ];
     await tester.tap(find.byType(Switch).last);
     await tester.pumpAndSettle();
     expect(find.text(l10n.phoneSystemCheckTrialOk), findsOneWidget);
+    expect(find.text(l10n.phoneSystemCheckLandlockOff), findsOneWidget);
+    expect(find.text(l10n.phoneSystemCheckPassed), findsOneWidget);
     await tester.tap(find.byKey(const Key('system-check-enable')));
     await tester.pumpAndSettle();
     expect(bridge.systemChanges, [true]);

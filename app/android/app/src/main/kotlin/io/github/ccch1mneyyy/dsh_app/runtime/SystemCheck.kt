@@ -17,8 +17,14 @@ object SystemCheck {
      * One requirement. [detail] is a stable code for the UI, or the launcher's line for [TRIAL];
      * [missing] names the options of a kernel item that are off.
      */
-    data class Item(val key: String, val ok: Boolean, val detail: String? = null, val missing: List<String> = emptyList()) {
-        fun toMap(): Map<String, Any?> = mapOf("key" to key, "ok" to ok, "detail" to detail, "missing" to missing)
+    data class Item(
+        val key: String,
+        val ok: Boolean,
+        val detail: String? = null,
+        val missing: List<String> = emptyList(),
+        val optional: Boolean = false,
+    ) {
+        fun toMap(): Map<String, Any?> = mapOf("key" to key, "ok" to ok, "detail" to detail, "missing" to missing, "optional" to optional)
     }
 
     const val ROOT = "root"
@@ -27,6 +33,7 @@ object SystemCheck {
     const val LAUNCHER = "launcher"
     const val CGROUP2 = "cgroup2"
     const val IMAGE = "image"
+    private const val LANDLOCK = "SECURITY_LANDLOCK"
     /**
      * The kernel options the system container requires, one item each with the options that
      * come with it: the pids controller dshns caps the container with, nftables (iptables-nft,
@@ -71,7 +78,7 @@ object SystemCheck {
         NAMESPACES.values.joinToString(" ") { "unshare -$it true >/dev/null 2>&1 && echo dsh-ns-$it=ok;" } +
         " d=/sys/fs/cgroup/dsh-check-$$; mkdir \$d 2>/dev/null && { test -e \$d/cgroup.kill && echo dsh-cg2=ok; rmdir \$d; }; " +
         "grep -qw pids /sys/fs/cgroup/cgroup.controllers && echo dsh-pids=ok; " +
-        "zcat /proc/config.gz 2>/dev/null | grep -E '^(# )?CONFIG_(" + KERNEL_OPTIONS.values.flatten().joinToString("|") + ")[= ]'"
+        "zcat /proc/config.gz 2>/dev/null | grep -E '^(# )?CONFIG_(" + KERNEL_OPTIONS.values.flatten().joinToString("|") + "|$LANDLOCK)[= ]'"
 
     fun run(context: Context): List<Item> {
         val items = ArrayList<Item>()
@@ -92,7 +99,19 @@ object SystemCheck {
         items += Item(IMAGE, image != null, image?.version ?: MISSING)
         items += if (items.any { !it.ok }) Item(TRIAL, false, SKIPPED) else trial(launcher.path)
         items += kernelOptions(probe.lines, root)
+        items += landlock(probe.lines, root)
         return items
+    }
+
+    // The kernel build flag is informational. Only an in-container probe can confirm enforcement.
+    internal fun landlock(lines: List<String>, root: Boolean): Item {
+        val detail = when {
+            !root -> NEEDS_ROOT
+            "CONFIG_$LANDLOCK=y" in lines -> null
+            "# CONFIG_$LANDLOCK is not set" in lines -> OFF
+            else -> UNSUPPORTED
+        }
+        return Item("kconfig:$LANDLOCK", detail == null, detail, optional = true)
     }
 
     /**
