@@ -31,6 +31,7 @@ object DshFlutterEngine {
             engine.plugins.add(io.github.ccch1mneyyy.dsh_app.runtime.SystemPlugin())
             engine.plugins.add(PhonePlugin())
             engine.plugins.add(io.github.ccch1mneyyy.dsh_app.root.RootPlugin())
+            engine.plugins.add(io.github.ccch1mneyyy.dsh_app.phone.skydive.SkydivePlugin())
             engine.plugins.add(NotifyPlugin())
             engine.plugins.add(FilesPlugin())
             engine.plugins.add(LinksPlugin())
